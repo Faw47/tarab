@@ -32,11 +32,7 @@ import { useRenderLog } from '../../lib/performance';
 import { playAdjacentTrack, toggleCurrentPlayback } from '../../lib/playback-actions';
 import { rangeProgressStyle } from '../../lib/range-progress-style';
 import { reportError } from '../../lib/report-error';
-import {
-  revealInFileManager,
-  setAudioBooster,
-  setPlaybackSpeed as setAudioPlaybackSpeed,
-} from '../../lib/tauri-commands';
+import { revealInFileManager } from '../../lib/tauri-commands';
 import { refreshTracksByFilePaths } from '../../lib/track-refresh';
 import { usePlayerStore } from '../../store/player-store';
 import { useSettingsStore } from '../../store/settings-store';
@@ -64,11 +60,9 @@ export const PlayerContent = memo(({ onClose }: PlayerContentProps) => {
   const {
     currentTrack,
     isPlaying,
-    playbackSpeed,
     shuffleEnabled,
     loopMode,
     lyrics,
-    boosterLevel,
     toggleShuffle,
     toggleLoop,
     addToQueue: addTrackToQueue,
@@ -76,11 +70,9 @@ export const PlayerContent = memo(({ onClose }: PlayerContentProps) => {
     useShallow((s) => ({
       currentTrack: s.currentTrack,
       isPlaying: s.isPlaying,
-      playbackSpeed: s.playbackSpeed,
       shuffleEnabled: s.shuffleEnabled,
       loopMode: s.loopMode,
       lyrics: s.lyrics,
-      boosterLevel: s.boosterLevel,
       toggleShuffle: s.toggleShuffle,
       toggleLoop: s.toggleLoop,
       addToQueue: s.addToQueue,
@@ -157,28 +149,6 @@ export const PlayerContent = memo(({ onClose }: PlayerContentProps) => {
     document.addEventListener('mousedown', handleClick);
     return () => document.removeEventListener('mousedown', handleClick);
   }, [showActions]);
-
-  useEffect(() => {
-    const applySpeed = async () => {
-      try {
-        await setAudioPlaybackSpeed(playbackSpeed);
-      } catch (err) {
-        reportError('Failed to sync playback speed', { source: 'player-content', error: err });
-      }
-    };
-    applySpeed();
-  }, [playbackSpeed]);
-
-  useEffect(() => {
-    const applyBooster = async () => {
-      try {
-        await setAudioBooster(boosterLevel);
-      } catch (err) {
-        reportError('Failed to sync audio booster', { source: 'player-content', error: err });
-      }
-    };
-    applyBooster();
-  }, [boosterLevel]);
 
   const handleTogglePlay = useCallback(async () => {
     try {

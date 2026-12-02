@@ -2,6 +2,18 @@ import { open } from '@tauri-apps/plugin-dialog';
 import { logger } from './logger';
 
 const DOMAIN = 'Dialog';
+export const AUDIO_FILE_EXTENSIONS = [
+  'mp3',
+  'flac',
+  'wav',
+  'ogg',
+  'opus',
+  'm4a',
+  'aac',
+  'aiff',
+  'aif',
+  'alac',
+];
 type DialogSelection = string | string[] | null;
 
 const firstSelection = (selected: DialogSelection): string | null =>
@@ -45,7 +57,7 @@ export const dialog = {
         filters: [
           {
             name: 'Audio',
-            extensions: ['mp3', 'm4a', 'flac', 'wav', 'ogg', 'opus'],
+            extensions: AUDIO_FILE_EXTENSIONS,
           },
         ],
       });

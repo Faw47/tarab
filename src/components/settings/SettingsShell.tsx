@@ -7,6 +7,7 @@ import {
 } from '@/hooks/use-liquid-segmented-pill';
 import { cn } from '@/lib/utils';
 
+import { version } from '../../../package.json';
 import type { SettingsPage } from '../../types';
 
 import { SettingsNavTab } from './primitives';
@@ -103,11 +104,15 @@ export const SettingsShell = memo(function SettingsShell({
           className={cn(
             'space-y-2 p-4',
             isNeobrutalism
-              ? 'relative border-2 border-black bg-white shadow-[4px_4px_0_0_#000]'
+              ? 'border-2 border-black bg-white shadow-[4px_4px_0_0_#000]'
               : 'rounded-2xl border border-white/[0.06] bg-black/20 backdrop-blur-md shadow-[inset_0_1px_0_rgba(255,255,255,0.04),0_2px_8px_rgba(0,0,0,0.1)]',
           )}
         >
-          <span className={cn('neo-version-badge', !isNeobrutalism && 'hidden')}>TARAB V1.1</span>
+          {isNeobrutalism ? (
+            <p className="text-xs font-semibold uppercase tracking-[0.12em] text-[#595959]">
+              Tarab v{version}
+            </p>
+          ) : null}
           <h1
             className={cn(
               'mb-1 text-text-primary',

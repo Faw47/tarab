@@ -72,7 +72,6 @@ const App = () => {
   useRenderLog('App');
   // Setup lifecycle listeners
   useSingleInstanceBridge();
-  useDesktopIntegration();
 
   // Navigation
   const {
@@ -250,7 +249,7 @@ const App = () => {
     },
     [openGlobalSearch, setSearchQuery],
   );
-  useDeepLinkBridge({ onSearch: handleDeepLinkSearch });
+  const deepLinkPlaybackDialog = useDeepLinkBridge({ onSearch: handleDeepLinkSearch });
   const { showDropOverlay } = useDroppedAudioImport({
     downloadArtwork,
     followSymlinks,
@@ -268,6 +267,7 @@ const App = () => {
     scanFolder: libraryScan.scanFolder,
     setLibraryFolders,
   });
+  const externalPlaybackDialog = launchFileDialog ?? deepLinkPlaybackDialog;
 
   useEffect(() => {
     document.documentElement.dataset.theme = theme;
@@ -317,8 +317,9 @@ const App = () => {
 
   usePlayerSessionRestore({ replaceView });
 
-  const { scheduleSessionSave, lastSavedPositionRef, lastSessionSaveRef } =
+  const { scheduleSessionSave, flushSessionSave, lastSavedPositionRef, lastSessionSaveRef } =
     useAppSessionPersistence({ currentView, albumDetails });
+  useDesktopIntegration(flushSessionSave);
 
   useCurrentTrackLyrics(autoLyrics);
   usePlaybackPositionEvents({
@@ -591,7 +592,7 @@ const App = () => {
             confirmDialog={confirmDialog}
             onCancelConfirmDialog={() => setConfirmDialog(null)}
           />
-          {launchFileDialog ? <ConfirmDialog {...launchFileDialog} /> : null}
+          {externalPlaybackDialog ? <ConfirmDialog {...externalPlaybackDialog} /> : null}
         </SmoothTimeProvider>
       </MotionConfig>
     </GlassSystemProvider>

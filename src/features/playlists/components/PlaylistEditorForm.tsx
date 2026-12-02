@@ -1,6 +1,6 @@
 import { clsx } from 'clsx';
 import { FolderSync, Music, Sparkles } from 'lucide-react';
-import { memo, useEffect } from 'react';
+import { memo, useEffect, useId } from 'react';
 import { useForm } from 'react-hook-form';
 import { useShallow } from 'zustand/react/shallow';
 import { Button } from '../../../components/ui/button';
@@ -37,6 +37,7 @@ export const PlaylistEditorForm = memo(
   ({ mode, isSaving = false, initial, onCancel, onSave }: PlaylistEditorFormProps) => {
     const { theme } = useSettingsStore(useShallow((s) => ({ theme: s.theme })));
     const isNeobrutalism = theme === 'neobrutalism';
+    const genreId = useId();
     const {
       register,
       handleSubmit,
@@ -193,6 +194,7 @@ export const PlaylistEditorForm = memo(
               <option value="TopRated">Top Rated</option>
               <option value="ByArtist">By Artist</option>
               <option value="ByAlbum">By Album</option>
+              <option value="ByGenre">By Genre</option>
               <option value="ByYear">By Year</option>
               <option value="LongerThan">Longer Than</option>
               <option value="ShorterThan">Shorter Than</option>
@@ -312,6 +314,38 @@ export const PlaylistEditorForm = memo(
                       : 'bg-surface-light text-text-primary rounded-lg border border-zinc-700',
                   )}
                 />
+              </div>
+            )}
+
+            {ruleKind === 'ByGenre' && (
+              <div>
+                <label
+                  htmlFor={genreId}
+                  className={clsx(
+                    'block text-xs mb-1',
+                    isNeobrutalism ? 'font-bold text-black' : 'text-text-muted',
+                  )}
+                >
+                  Genre
+                </label>
+                <input
+                  {...register('ruleValues.genre')}
+                  id={genreId}
+                  aria-required="true"
+                  aria-invalid={Boolean(errors.ruleValues?.genre)}
+                  aria-describedby={errors.ruleValues?.genre ? `${genreId}-error` : undefined}
+                  className={clsx(
+                    'w-full px-3 py-2',
+                    isNeobrutalism
+                      ? 'bg-white border-2 border-black rounded-none text-black font-bold'
+                      : 'bg-surface-light text-text-primary rounded-lg border border-zinc-700',
+                  )}
+                />
+                {errors.ruleValues?.genre?.message && (
+                  <p id={`${genreId}-error`} className="text-xs text-red-500 font-bold mt-1">
+                    {errors.ruleValues.genre.message}
+                  </p>
+                )}
               </div>
             )}
 

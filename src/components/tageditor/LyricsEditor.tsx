@@ -16,14 +16,10 @@ import {
 import { memo, useCallback, useEffect, useMemo, useReducer, useRef, useState } from 'react';
 import { useShallow } from 'zustand/react/shallow';
 import { formatTime } from '../../lib/format-time';
-import {
-  pauseCurrentPlayback,
-  resumeCurrentPlayback,
-  seekToPosition,
-  startEditorPreview,
-} from '../../lib/playback-actions';
+import { PlaybackCoordinator } from '../../lib/playback-actions';
 import { rangeProgressStyle } from '../../lib/range-progress-style';
 import { usePlayerStore } from '../../store/player-store';
+import type { Track } from '../../types';
 
 interface LyricLine {
   id: string;
@@ -32,7 +28,7 @@ interface LyricLine {
 }
 
 interface LyricsEditorProps {
-  trackPath: string;
+  track: Track;
   lyricsContent: string;
   onChange: (content: string) => void;
   onSave: () => void;
@@ -156,18 +152,17 @@ export const lyricsEquivalent = (a: string, b: string): boolean => {
 const REPEAT_DURATION = 5; // seconds
 
 export const LyricsEditor = memo(
-  ({ trackPath, lyricsContent, onChange, onSave, isSaving }: LyricsEditorProps) => {
-    const { currentTrack, isPlaying, currentTime, duration, setCurrentTime, hasActivePlayback } =
-      usePlayerStore(
-        useShallow((s) => ({
-          currentTrack: s.currentTrack,
-          isPlaying: s.isPlaying,
-          currentTime: s.currentTime,
-          duration: s.duration,
-          setCurrentTime: s.setCurrentTime,
-          hasActivePlayback: s.hasActivePlayback,
-        })),
-      );
+  ({ track, lyricsContent, onChange, onSave, isSaving }: LyricsEditorProps) => {
+    const trackPath = track.filePath;
+    const { currentTrack, isPlaying, currentTime, duration, hasActivePlayback } = usePlayerStore(
+      useShallow((s) => ({
+        currentTrack: s.currentTrack,
+        isPlaying: s.isPlaying,
+        currentTime: s.currentTime,
+        duration: s.duration,
+        hasActivePlayback: s.hasActivePlayback,
+      })),
+    );
 
     const [view, setView] = useState<'sync' | 'text'>('sync');
 
@@ -259,7 +254,7 @@ export const LyricsEditor = memo(
       if (isSeekingRef.current) return;
 
       isSeekingRef.current = true;
-      seekToPosition(repeatRange.start)
+      PlaybackCoordinator.seek(repeatRange.start, trackPath)
         .catch((e) => {
           console.error('Repeat seek failed:', e);
           showError('Failed to repeat');
@@ -267,15 +262,7 @@ export const LyricsEditor = memo(
         .finally(() => {
           isSeekingRef.current = false;
         });
-    }, [
-      currentTime,
-      isRepeating,
-      repeatRange,
-      isCurrentTrack,
-      isPlaying,
-      setCurrentTime,
-      showError,
-    ]);
+    }, [currentTime, isRepeating, repeatRange, isCurrentTrack, isPlaying, showError, trackPath]);
 
     // Sync lines → parent only from sync view to avoid circular updates
     useEffect(() => {
@@ -322,22 +309,16 @@ export const LyricsEditor = memo(
 
     const handleTogglePlay = useCallback(async () => {
       try {
-        if (!isCurrentTrack) {
-          await startEditorPreview(trackPath);
-        } else if (isPlaying) {
-          await pauseCurrentPlayback();
+        if (!isCurrentTrack || !hasActivePlayback) {
+          await PlaybackCoordinator.previewFile(track);
         } else {
-          if (!hasActivePlayback) {
-            await startEditorPreview(trackPath);
-          } else {
-            await resumeCurrentPlayback();
-          }
+          await PlaybackCoordinator.toggle(trackPath);
         }
       } catch (e) {
         console.error('Failed to toggle playback:', e);
         showError('Failed to control playback');
       }
-    }, [trackPath, isCurrentTrack, isPlaying, hasActivePlayback, showError]);
+    }, [track, trackPath, isCurrentTrack, hasActivePlayback, showError]);
 
     // Keep ref current so the keyboard handler always calls the latest version
     useEffect(() => {
@@ -375,13 +356,13 @@ export const LyricsEditor = memo(
           return;
         }
         try {
-          await seekToPosition(time);
+          await PlaybackCoordinator.seek(time, trackPath);
         } catch (e) {
           console.error('Failed to seek:', e);
           showError('Failed to seek');
         }
       },
-      [isCurrentTrack, showError],
+      [isCurrentTrack, showError, trackPath],
     );
 
     const handleLineClick = useCallback(

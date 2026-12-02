@@ -6,22 +6,15 @@ import { usePlaylistRepair } from '../usePlaylistRepair';
 
 const eventListeners = vi.hoisted(() => new Map<string, (event: { payload: unknown }) => void>());
 const listenMock = vi.hoisted(() => vi.fn());
-const revealItemInDirMock = vi.hoisted(() => vi.fn(async () => undefined));
-const getPlaylistsDataPathMock = vi.hoisted(() => vi.fn(async () => '/data/playlists.json'));
-const resetPlaylistsDataMock = vi.hoisted(() => vi.fn(async () => undefined));
+const invokeMock = vi.hoisted(() => vi.fn(async () => undefined));
 const reportErrorMock = vi.hoisted(() => vi.fn());
 
 vi.mock('@tauri-apps/api/event', () => ({
   listen: listenMock,
 }));
 
-vi.mock('@tauri-apps/plugin-opener', () => ({
-  revealItemInDir: revealItemInDirMock,
-}));
-
-vi.mock('../../../lib/tauri-commands', () => ({
-  getPlaylistsDataPath: getPlaylistsDataPathMock,
-  resetPlaylistsData: resetPlaylistsDataMock,
+vi.mock('@tauri-apps/api/core', () => ({
+  invoke: invokeMock,
 }));
 
 vi.mock('../../../lib/report-error', () => ({
@@ -128,18 +121,17 @@ describe('usePlaylistRepair', () => {
       await dialog?.onConfirm?.();
     });
 
-    expect(resetPlaylistsDataMock).toHaveBeenCalled();
+    expect(invokeMock).toHaveBeenCalledWith('reset_playlists_data', undefined);
     expect(invalidateQueries).toHaveBeenCalledWith({ queryKey: ['playlists'] });
   });
 
-  it('opens the playlists data path in the file manager', async () => {
+  it('opens the playlists data folder through a native command with no path argument', async () => {
     const { result } = renderPlaylistRepair();
 
     await act(async () => {
       await result.current.handleOpenPlaylistsDataFolder();
     });
 
-    expect(getPlaylistsDataPathMock).toHaveBeenCalled();
-    expect(revealItemInDirMock).toHaveBeenCalledWith('/data/playlists.json');
+    expect(invokeMock.mock.calls).toEqual([['open_playlists_data_folder', undefined]]);
   });
 });

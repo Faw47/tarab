@@ -6,7 +6,7 @@
 **Source of truth for finding names and dispositions:** `docs/audits/tarab-remediation-ledger.md` (160 entries).  
 **Historical original audit:** `docs/audits/2026-10-17-tarab-comprehensive-audit.md`.  
 **Release artifacts reference:** `docs/release-evidence-1.0.0.md` (dated 2026-07-28; not proof of October revision or signed distribution).  
-**Review method:** GitHub contents/diffs, CI status and logs, repository permissions, release definitions, release metadata, and audit ledger. Native app GUI/audio/device tests were **not** executed in this chat. The initial review had no local checkout. The continuation below records the now-available local checkout and actual frontend checks; Rust/native tests remain unavailable locally.
+**Review method:** The October review used GitHub contents and diffs, CI status and logs, repository permissions, release definitions, release metadata, and the audit ledger. The November entries record later frontend, Rust, and virtual desktop verification from the Linux workspace.
 
 ## Original merge record and CI snapshot
 
@@ -47,6 +47,152 @@ The next implementation scope is security and data integrity: **SEC-05** must re
 
 **Code merge record:** #24 (`6c14bd7`), #20 (`afe4559`) and #23 (`87a0c59`) each passed all five checks on their final heads and independent code review before merging. Source changes on `main` at `a3a8f5a` match the tested combined candidate for `src/`, `src-tauri/`, `scripts/`, package manifest and lockfile. Combined-main CI remains a separate check. Native desktop acceptance and release qualification remain open.
 
+## November 29 remediation candidate
+
+These changes were tested in the Linux cloud checkout based on `f9058f8`. The historical
+dispositions below still describe the October baseline. Cross-platform acceptance and
+independent review findings need to be recorded before updating the ledger's disposition counts.
+
+| Findings | Candidate changes and evidence |
+| --- | --- |
+| SEC-05 | Native grant creation and reauthorization reject top-level roots, the bare home directory, and paths that cannot be stored losslessly. The POSIX check treats `/` as the root. Mounted folders remain eligible. Import consent retrieves the full folder path through main-window IPC and retains the file-open choice after a refused import. A second-instance file-open smoke test showed the consent prompt on Linux. |
+| QA-29 | All fixed stores cap reads and serialized writes at 16 MiB. Staged writes are synced before replacement and a legacy Windows backup is readable when its primary is missing. Existing oversized files stay on disk and need manual recovery. Linux tests cover oversize and failed replacement. Windows still needs an acceptance check. |
+| PB-20 | Ordinary native exits request a fresh hydrated session and wait for acknowledgement. A Linux window-manager Close on a virtual display wrote a fresh snapshot and exited. An early close before the renderer responded exercised the bounded fallback. macOS and Windows quit paths still need native acceptance. Tao's Windows session-end path bypasses the save request, so OS logout and shutdown still need a native solution. |
+| SEC-06, SEC-14 | Track reveal uses the validated native file path. Playlist repair opens a fixed app-data folder and the raw renderer reveal permission is removed. Database deletes enforce stored library grants and folder boundaries. The unused path-rename IPC command was removed. |
+| SEC-07 | Native online lyrics reads the persisted opt-in, and request errors omit the URL and track metadata. Renderer settings writes are ordered before automatic lookup. Tests exercised opt-in and local-only behavior without contacting LRCLIB. |
+| SEC-09, SEC-19 | Linux media artwork uses private temporary files with cleanup on replacement, clearing, and exit. Both app webviews have an app-document navigation guard. The Linux plugin tests and app-origin tests passed. |
+| PB-23 | A paused crossfade keeps its mix until resume. Completion promotes the incoming track at full volume and emits one transition, including when the outgoing track ends early. Tests use idle sinks and deterministic elapsed times. |
+| LD-11, FE-34, FE-37, FE-39, FE-44 | Corrected library and settings labels, added keyboard-operable collapsed player controls, and added Browse Library to both empty queue themes. |
+| SEC-18, QA-19, QA-20, QA-21, QA-23 | CI pins actions, uses read-only permissions, caches Rust, and reports frontend coverage. Both Linux release jobs run Rust tests. Reruns preserve existing release assets. The vendored media patches are recorded. Coverage thresholds and GitHub workflow execution remain open. |
+| SEC-17 | Upgraded rusqlite to 0.43 and the bundled SQLite to 3.54.1. RustSec also drove compatible lockfile updates for cookie, quinn-udp, rustls-webpki, url, and webpki-roots. The configured audit gate passes with 18 RustSec warnings, including the glib dependency still required by Tauri's Linux GTK stack. |
+| GHSA-mrhx-c7xc-m3w5 | The production dependency audit found an advisory on Zod 4.3.6. The candidate raises the minimum to 4.6.6, updates the locked production and tooling references, and passes the JavaScript production audit. |
+
+The final Linux run of `pnpm verify:release` passed 396 frontend tests, 160 application Rust
+tests, the IPC and release configuration checks, the production and Storybook builds, Knip,
+Rust formatting, and strict Clippy. Coverage measured 47.08% of frontend lines.
+
+The release decision remains **NO-GO**. Remaining implementation includes native playback
+command ordering, editor preview ownership, native traversal evidence for scan reconciliation,
+and the rest of the open data-integrity and product work. The original release matrix still
+requires desktop evidence on macOS, Windows, and Linux with real audio devices, signing and
+installer verification, and repository-side enforcement.
+
+## November 30 remediation candidate
+
+This continuation uses the same Linux checkout based on `f9058f8`.
+
+| Findings | Candidate changes and evidence |
+| --- | --- |
+| SEC-08 | The mini player sends typed playback and window intents to main through a dedicated command. The resolved capability test confirms the mini player has no general event-emission permission. A native Linux smoke test with a virtual display and ALSA null output confirmed snapshots, play and pause, a seek while paused, and Show Main focus transfer. |
+| SEC-13, PB-33 | Rust owns bounded, single-use traversal evidence valid for 30 minutes. Cancellation, supersession, expiry, and changes to the granted folder block pending commits. Cached rows are purged only after complete traversal and a fresh path absence check. Folder reconciliation compares the stored path prefix case-sensitively. |
+| SEC-16 | Renderer diagnostics redact path-like values. The native application log targets and `startup-error.log` redact the home-directory prefix. |
+| PB-16, PB-17 | Reorder updates positions in a transaction, preserves entry metadata, and rejects stale orders. Add, remove, and reorder reuse the same request ID on retry. Rust holds the last 256 successful operations in memory. The UI fetches current data after a mutation or replay. |
+| LD-14 | Settings hydration validates fields independently and treats unversioned data as legacy for the online-lyrics opt-in. Native grant sync waits for hydration before updating the cached roots. The app displays a save failure even when it occurred before the toast listener mounted. |
+| PB-24, PB-25 | A paused seek or device recovery starts with the replacement sink paused. Consecutive queued seeks can share one source restart. The decoder skips other tracks' packets. The Linux virtual-output smoke test confirmed that both windows show the new position and stay paused. Physical audio acceptance remains open. |
+
+Release checks passed in Linux, with the frontend portion rerun after the final mini-player fix.
+The final runs passed 410 frontend tests, 115 IPC contracts, the production and Storybook builds,
+Knip, release configuration, 175 Rust tests, Rust formatting, `cargo check`, and strict Clippy.
+The dependency audit passed with 18 allowed RustSec warnings.
+
+### Playback ordering and editor continuation
+
+- **LD-04, PB-28** The main renderer serializes source requests and transport actions. A newer
+  direct Play or Stop supersedes earlier queued requests before they reach native playback.
+  Accepted actions update the renderer before the next request. Stop advances the generation,
+  and gapless handoffs commit on the audio command thread. Queue edits are checked both when
+  dispatching automatic playback and when matching the entry that actually started.
+- **LD-04** The lyrics editor selects the edited track as the active source, preserving the queue.
+  Timing controls use the edited file as their seek target, including at the native command boundary.
+  The metadata editor now uses the full available window width so the Lyrics tab stays reachable.
+- A native Linux smoke test on a virtual display with ALSA null output processed two quick Next
+  clicks on a three-track queue. The player and persisted session showed track three at index two.
+  Playing track one from the lyrics editor updated the active source. Pausing and then seeking
+  persisted the new position with playback paused and the three original queue entries intact.
+
+The Linux release checks passed with 419 frontend tests, 176 Rust tests, and 115 IPC contracts.
+The final frontend run after the editor width fix passed TypeScript, Biome, both builds, and Knip.
+The native code passed Rust formatting, strict Clippy, and `cargo check`.
+
+### Decoder startup acknowledgement
+
+- Play and crossfade now acknowledge after the audio thread decodes an initial playable buffer and
+  installs the new sink. A startup failure preserves the previous source. Automatic advance skips
+  rejected files and stops on shared output or IPC failures.
+- The renderer commits a confirmed crossfade in the transport queue before processing Next. Rust
+  checks the outgoing generation and paused state before starting a crossfade. Gapless preloads
+  also check for playable samples before appending a source.
+- A Linux smoke test with a virtual display and ALSA null output attempted a header-only WAV while
+  a valid track was playing. The valid track kept its queue index and its position kept advancing.
+
+`pnpm verify:release` passed with 423 frontend tests, 177 Rust tests, 115 IPC checks, both builds,
+and strict Clippy. A separate `cargo check --locked` also passed.
+
+### Filesystem safety and external playback links
+
+- Moves, renames, rollback moves, and recoverable Trash restores use filesystem operations that
+  refuse occupied targets. The collision regression covers same-volume moves and the copy path
+  used across volumes. Filesystems that reject the no-replace rename flag can use a hard link
+  where supported. A move preserves the copy and any Trash recovery record if source removal
+  fails. Staged writers hold the reserved file open while writing and syncing.
+- Playback, crossfade, gapless preload, seeks, and output recovery use the checked native path.
+  Metadata and artwork reads also use the checked path while preserving the track ID. Tag updates
+  parse and modify the same staged copy. Linux and macOS open path components relative to directory
+  handles, including search-only directories. Windows verifies the opened file's path. The
+  platform filesystem helpers type-checked for Windows x64 and macOS arm64.
+- External play links prompt with the linked track's name. A running Linux instance received the
+  same link twice. Cancel preserved existing playback, and Play switched to the linked track.
+  The listener retains links received during startup and handles a mirrored launch only once.
+  Existing public IDs still resolve, so per-install ID migration remains open.
+- The Linux desktop entry advertises Tarab's audio types and accepts both file and `tarab:` URL
+  arguments. The Rust launch handler accepts local file URLs alongside native paths.
+
+`pnpm verify:release` passed with 426 frontend tests, 183 Rust tests, 115 IPC contracts, both builds,
+and strict Clippy. `cargo check --locked` passed, and the dependency audit had 18 allowed RustSec
+warnings. A Linux test across distinct mounts verified that a move preserved an occupied target
+and succeeded after the target was cleared.
+
+The final Linux x64 Debian package launched in a clean profile with networking disabled. Its
+desktop entry opened a WAV by file URL. Play once started playback on a virtual ALSA device
+without saving a library grant. A second desktop launch delivered a Tarab search link, and
+closing the window saved the playback session. The x64 AppImage also opened offline in
+extract-and-run mode and saved its session on close. Tauri generated an absolute `.DirIcon`
+link. The local AppImage was repacked with a relative link and retested. Those November
+artifacts required glibc 2.39. The December continuation records the subsequent baseline build.
+
+The release decision remains **NO-GO**. Rapid crossfade, gapless, and device transitions still
+need real-device acceptance. Windows filesystem mutations still use path names for parent
+traversal, and the hard-link fallback needs testing on a network filesystem. Windows shutdown
+persistence, macOS and Windows desktop behavior, signed installers, GitHub branch protection,
+and the product backlog remain open.
+
+### December 1 continuation
+
+- The Linux release jobs repair an AppImage icon link that points outside its archive before
+  uploading the package. The repair reuses the bundle's runtime and Tauri's existing package
+  tools. Linux x64 checks exercised both tool paths, confirmed that a valid archive stayed
+  byte-for-byte intact, and started the repaired executables offline in clean profiles.
+  The workflow's new smoke test passed locally for the AppImage and Debian executable.
+- Windows exits without a successful renderer save now attempt to checkpoint the position of
+  the active or paused track, if that track matches the existing saved session. The fallback
+  preserves the saved queue and allows pending renderer writes to finish. Windows logout,
+  shutdown, and restart tests still need a native runner and an audio device.
+- The watcher reports changed and removed paths using the configured folder spelling, including
+  for folders reached through a symlink. It still registers each watch against the resolved path.
+- A Linux package run migrated a synthetic legacy `music-player` directory and retained its data,
+  saved volume, shuffle, and repeat preferences.
+
+Linux `pnpm verify:release` and `cargo check --locked` passed with 427 frontend tests, 187 Rust
+tests, 115 IPC contracts, the production and Storybook builds, and strict Clippy.
+
+The x64 release executable built on Ubuntu 22.04 with the pinned Node and Rust toolchains. Its
+highest required glibc symbol version is 2.34. The Debian package now declares `libasound2` and
+`xdg-utils` explicitly. Both the installed Debian package and the repaired AppImage passed
+clean-profile startup and session saving in offline Ubuntu 22.04 and Debian 12 containers.
+The final Debian package also passed Play once, search-link delivery, and legacy data migration
+on the offline virtual desktop.
+ARM64, hosted release workflow execution, and physical devices remain unverified.
+
 ## Priority and execution plan
 
 The original Claude workflow is preserved: one tracked finding or tightly coupled root-cause group per branch/PR, no unrelated refactors, traceable G1 (failing regression before + passing after), G2 (targeted and full checks), G3 (independent adversarial review), and native OS check when required. Keep the `main` branch out of release until the last acceptance gate.
@@ -60,9 +206,9 @@ The original Claude workflow is preserved: one tracked finding or tightly couple
 7. **Formal test and release engineering.** Resolve QA-18 generated Rust/TypeScript IPC binding and missing-test decisions; agree any numeric coverage threshold separately, then add CI enforcement, current release security action pinning and minimal permissions, eliminate `--clobber`-style nondeterministic publication, exercise `pnpm verify:release`/native smoke gates, require protected branch checks and reviewed releases.
 8. **Release candidate only after closure.** Validate signed/notarized macOS DMG, Authenticode-signed Windows installers, x64/arm64 Linux packages, reproducible checked checksums and attestations, clean install/upgrade/file associations/offline startup on all supported hosts. Do not auto-tag or publish until these gates pass and release authorization is explicit.
 
-## Full outstanding ledger — all 97 items
+## October baseline — 97 outstanding items
 
-This enumeration is generated directly from the original ledger's current dispositions. **PENDING does not always mean no code exists:** 16 such rows already point to merged or drafted remediation commits and must be reconciled rather than reimplemented blindly.
+This list records the original October dispositions. Sixteen pending rows already pointed to merged or drafted remediation commits. The November candidate sections above record subsequent changes and verification.
 
 ### NATIVE VALIDATION REQUIRED (10)
 

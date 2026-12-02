@@ -3,7 +3,6 @@ import type { NavView } from '../../components/navigation';
 import {
   dbGetTracksByAlbumArtist,
   dbGetTracksByIds,
-  setPlaybackSpeed as setAudioPlaybackSpeed,
   setVolume as setAudioVolume,
 } from '../../lib/tauri-commands';
 import { usePlayerStore } from '../../store/player-store';
@@ -128,11 +127,12 @@ export function usePlayerSessionRestore({
         player.setCurrentTime(Math.max(0, session.currentTime));
       }
 
-      if (typeof session.playbackSpeed === 'number' && session.playbackSpeed > 0) {
+      if (Number.isFinite(session.playbackSpeed) && session.playbackSpeed > 0) {
         player.setPlaybackSpeed(session.playbackSpeed);
-        setAudioPlaybackSpeed(session.playbackSpeed).catch((err) =>
-          console.error('Failed to restore speed:', err),
-        );
+      }
+
+      if (typeof session.boosterLevel === 'number' && Number.isFinite(session.boosterLevel)) {
+        player.setBoosterLevel(session.boosterLevel);
       }
 
       if (typeof session.volume === 'number' && session.volume >= 0) {

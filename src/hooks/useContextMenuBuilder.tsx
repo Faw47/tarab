@@ -1,11 +1,23 @@
 import type { QueryClient } from '@tanstack/react-query';
-import { Edit2, FolderOpen, Library, ListMusic, ListPlus, Play, Star, Trash2 } from 'lucide-react';
+import {
+  Edit2,
+  FolderOpen,
+  Library,
+  Link,
+  ListMusic,
+  ListPlus,
+  Play,
+  Star,
+  Trash2,
+} from 'lucide-react';
 import { useMemo } from 'react';
+import { toast } from 'sonner';
 import type { ContextMenuItem } from '../components/shared/ContextMenu';
 import { invalidateLibraryForMutation } from '../features/library/mutations';
 import { startPlayback } from '../lib/playback-actions';
 import { reportError } from '../lib/report-error';
-import { dbSetTrackRating } from '../lib/tauri-commands';
+import { dbCreateTrackPlaybackLink, dbSetTrackRating } from '../lib/tauri-commands';
+import { clipboard } from '../platform/clipboard';
 import type { Track } from '../types';
 
 interface UseContextMenuBuilderProps {
@@ -91,6 +103,29 @@ export function useContextMenuBuilder({
                 openPlaylistPicker(selectedOrContext);
               },
             },
+            ...(selectedOrContext.length === 1
+              ? [
+                  {
+                    id: 'copy-playback-link',
+                    label: 'Copy Playback Link',
+                    icon: <Link className="w-4 h-4" />,
+                    onClick: async () => {
+                      try {
+                        const link = await dbCreateTrackPlaybackLink(selectedOrContext[0].id);
+                        if (!(await clipboard.writeText(link))) {
+                          reportError('Failed to write to the clipboard');
+                          return;
+                        }
+                        toast.success('Playback link copied', {
+                          description: 'This link works with this Tarab library.',
+                        });
+                      } catch (error) {
+                        reportError('Failed to copy playback link', { source: 'app', error });
+                      }
+                    },
+                  },
+                ]
+              : []),
             // Edit actions
             {
               id: 'edit',

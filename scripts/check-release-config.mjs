@@ -12,6 +12,7 @@ const releaseWorkflow = await readFile(
   new URL('../.github/workflows/release.yml', import.meta.url),
   'utf8',
 );
+const ciWorkflow = await readFile(new URL('../.github/workflows/ci.yml', import.meta.url), 'utf8');
 
 const failures = [];
 const expectedVersion = packageJson.version;
@@ -20,7 +21,18 @@ const deepLinkSchemes = tauriConfig.plugins?.['deep-link']?.desktop?.schemes;
 const fileAssociationExtensions = new Set(
   (tauriConfig.bundle?.fileAssociations ?? []).flatMap((association) => association.ext ?? []),
 );
-const requiredAudioExtensions = ['mp3', 'flac', 'aiff', 'wav', 'ogg', 'm4a', 'aac', 'alac', 'wma'];
+const requiredAudioExtensions = [
+  'mp3',
+  'flac',
+  'aiff',
+  'aif',
+  'wav',
+  'ogg',
+  'm4a',
+  'aac',
+  'alac',
+  'opus',
+];
 
 if (expectedVersion !== tauriConfig.version || expectedVersion !== cargoVersion) {
   failures.push(
@@ -50,6 +62,35 @@ for (const extension of requiredAudioExtensions) {
   }
 }
 
+const linuxTemplate = 'linux/Tarab.desktop';
+const desktopEntry = await readFile(
+  new URL(`../src-tauri/${linuxTemplate}`, import.meta.url),
+  'utf8',
+);
+const linuxBundle = tauriConfig.bundle?.linux;
+const desktopMimeTypes = new Set(desktopEntry.match(/^MimeType=(.*)$/m)?.[1].split(';') ?? []);
+const requiredDesktopMimeTypes = [
+  'x-scheme-handler/tarab',
+  'audio/mpeg',
+  'audio/flac',
+  'audio/x-aiff',
+  'audio/vnd.wave',
+  'audio/ogg',
+  'audio/mp4',
+  'audio/aac',
+  'audio/x-opus+ogg',
+];
+if (
+  linuxBundle?.deb?.desktopTemplate !== linuxTemplate ||
+  linuxBundle?.rpm?.desktopTemplate !== linuxTemplate ||
+  !/^Exec=\{\{exec\}\} %U\r?$/m.test(desktopEntry) ||
+  !requiredDesktopMimeTypes.every((mime) => desktopMimeTypes.has(mime))
+) {
+  failures.push(
+    'Linux desktop launchers must pass file and link arguments and register their MIME types.',
+  );
+}
+
 const mainWindow = (tauriConfig.app?.windows ?? []).find((window) => window.label === 'main');
 if (mainWindow?.visible !== false) {
   failures.push(
@@ -65,11 +106,12 @@ const openerUrlPermissions = openerCapability.permissions.filter(
 if (
   openerCapability.windows?.length !== 1 ||
   openerCapability.windows[0] !== 'main' ||
+  openerCapability.permissions.length !== 1 ||
   openerUrlPermissions.length !== 1 ||
   openerUrlPermissions[0].allow?.length !== 1 ||
   openerUrlPermissions[0].allow[0]?.url !== allowedHelpUrl
 ) {
-  failures.push('The main-window opener must allow exactly the Tarab Help README URL (QA-10).');
+  failures.push('The opener capability must grant only the main-window Help URL (QA-10, SEC-06).');
 }
 
 if (mainWindow?.backgroundThrottling !== 'disabled') {
@@ -98,10 +140,14 @@ if (
   failures.push('The production CSP must not permit arbitrary HTTP or HTTPS connections.');
 }
 
-const remoteActionReferences = [...releaseWorkflow.matchAll(/^\s*-?\s*uses:\s*([^#\s]+)/gm)].map(
-  (match) => match[1],
+const workflows = [
+  ['CI', ciWorkflow],
+  ['Release', releaseWorkflow],
+];
+const remoteActionReferences = workflows.flatMap(([name, workflow]) =>
+  [...workflow.matchAll(/^\s*-?\s*uses:\s*([^#\s]+)/gm)].map((match) => [name, match[1]]),
 );
-for (const actionReference of remoteActionReferences) {
+for (const [name, actionReference] of remoteActionReferences) {
   if (actionReference.startsWith('./')) {
     continue;
   }
@@ -110,9 +156,17 @@ for (const actionReference of remoteActionReferences) {
   const revision = separator >= 0 ? actionReference.slice(separator + 1) : '';
   if (!/^[0-9a-f]{40}$/.test(revision)) {
     failures.push(
-      `Release workflow action must use an immutable 40-character commit: ${actionReference}`,
+      `${name} workflow action must use an immutable 40-character commit: ${actionReference}`,
     );
   }
+}
+
+if (!/^permissions:\n {2}contents: read\s*$/m.test(ciWorkflow)) {
+  failures.push('CI must set read-only contents permissions.');
+}
+
+if (/\bgh[ \t]+release[ \t]+upload\b/.test(releaseWorkflow)) {
+  failures.push('The release workflow must create a new release and preserve existing assets.');
 }
 
 // Release builds must unwind: parse_guard catches parser panics on malformed media files, which

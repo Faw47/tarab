@@ -56,7 +56,10 @@ export function useAppSessionPersistence({
 
   useEffect(() => {
     const unsubscribe = usePlayerStore.subscribe((state, previousState) => {
-      if (state.volume !== previousState.volume) {
+      if (
+        state.volume !== previousState.volume ||
+        state.boosterLevel !== previousState.boosterLevel
+      ) {
         scheduleSessionSave(true);
       }
     });

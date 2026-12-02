@@ -1,5 +1,5 @@
 import { emitTo } from '@tauri-apps/api/event';
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { useTauriEvent } from '../../hooks/useTauriEvent';
 import {
   pauseCurrentPlayback,
@@ -42,7 +42,7 @@ const MEDIA_ARTWORK_CACHE_LIMIT = 200;
  * Canonical desktop bridge owner for main window integration.
  * Handles native sync, snapshot bridge, and control intents.
  */
-export function useDesktopIntegration() {
+export function useDesktopIntegration(flushSessionSave: () => Promise<boolean>) {
   const [startupReady, setStartupReady] = useState(false);
   const currentTrack = usePlayerStore((s) => s.currentTrack);
   const isPlaying = usePlayerStore((s) => s.isPlaying);
@@ -56,13 +56,22 @@ export function useDesktopIntegration() {
   const mediaKeysEnabled = useSettingsStore((s) => s.desktopMediaKeysEnabled);
   const miniWindowEnabled = useSettingsStore((s) => s.desktopMiniWindowEnabled);
   const hideToStatusIconOnClose = useSettingsStore((s) => s.hideToStatusIconOnClose);
+  const pausedPosition = usePlayerStore((s) =>
+    miniWindowEnabled && !s.isPlaying ? s.currentTime : null,
+  );
 
   const lastActionRef = useRef<{ action: DesktopControlAction; at: number } | null>(null);
+  const flushSessionSaveRef = useRef(flushSessionSave);
   const mediaArtworkCacheRef = useRef<Map<string, string | null>>(new Map());
   // Metadata (title, artist, album, artwork) last applied to the OS media session. Periodic syncs
   // only update playback state, so artwork is not re-sent and re-decoded every two seconds.
   const lastMediaMetadataKeyRef = useRef<string | null>(null);
   const mediaSyncSequenceRef = useRef(0);
+
+  // Keep the native listener installed across navigation while using the latest committed view.
+  useLayoutEffect(() => {
+    flushSessionSaveRef.current = flushSessionSave;
+  }, [flushSessionSave]);
 
   useEffect(() => {
     const timer = window.setTimeout(() => setStartupReady(true), 800);
@@ -233,6 +242,7 @@ export function useDesktopIntegration() {
     startupReady,
     currentTrack?.id,
     isPlaying,
+    pausedPosition,
     queueIndex,
     queueVersion,
   ]);
@@ -342,17 +352,20 @@ export function useDesktopIntegration() {
               await desktopFocusMainWindow();
               return;
             case 'toggle-mini':
-              if (miniWindowEnabled) {
+              if (useSettingsStore.getState().desktopMiniWindowEnabled) {
                 await desktopToggleMiniWindow();
               }
               return;
-            case 'quit':
+            case 'quit': {
+              let sessionSaved = false;
               try {
+                sessionSaved = await flushSessionSaveRef.current();
                 await flushPlayerStateWrites();
               } finally {
-                await desktopQuitApplication();
+                await desktopQuitApplication(sessionSaved);
               }
               return;
+            }
             default:
               return;
           }
@@ -365,7 +378,7 @@ export function useDesktopIntegration() {
         }
       })();
     },
-    [miniWindowEnabled],
+    [],
     (error) =>
       logError('Failed to setup desktop action listener', { source: 'desktop-bridge', error }),
   );
@@ -384,21 +397,5 @@ export function useDesktopIntegration() {
     [miniWindowEnabled],
     (error) =>
       logError('Failed to setup desktop seek listener', { source: 'desktop-bridge', error }),
-  );
-
-  useTauriEvent<void>(
-    'menu-quit',
-    () => {
-      void flushPlayerStateWrites()
-        .finally(desktopQuitApplication)
-        .catch((error) => {
-          reportError('Failed to quit from menu', {
-            source: 'desktop-bridge',
-            error,
-          });
-        });
-    },
-    [],
-    (error) => logError('Failed to setup menu-quit listener', { source: 'desktop-bridge', error }),
   );
 }

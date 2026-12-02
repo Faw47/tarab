@@ -16,6 +16,8 @@ pub struct PlaybackSession {
     pub current_time: f64,
     pub playback_speed: f64,
     pub volume: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub booster_level: Option<f64>,
     pub was_playing: bool,
     pub shuffle_enabled: bool,
     pub loop_mode: String,

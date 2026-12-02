@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name={{name}}
+{{#if comment}}
+Comment={{comment}}
+{{/if}}
+Exec={{exec}} %U
+Icon={{icon}}
+StartupWMClass={{icon}}
+Terminal=false
+Categories={{categories}}
+MimeType=x-scheme-handler/tarab;audio/mpeg;audio/flac;audio/x-aiff;audio/vnd.wave;audio/ogg;audio/x-vorbis+ogg;audio/x-flac+ogg;audio/x-opus+ogg;audio/mp4;audio/aac;

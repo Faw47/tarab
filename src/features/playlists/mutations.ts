@@ -1,4 +1,4 @@
-import { useMutation, useQueryClient } from '@tanstack/react-query';
+import { type QueryClient, useMutation, useQueryClient } from '@tanstack/react-query';
 import type { BackendSmartPlaylistRule, PlaylistType } from '../../types';
 import {
   addTracksToPlaylist,
@@ -13,6 +13,16 @@ import {
   updatePlaylist,
 } from './api';
 import { playlistKeys } from './queryKeys';
+
+type TrackMutationVariables = { playlistId: string; trackIds: string[]; mutationId: string };
+
+async function refreshPlaylist(queryClient: QueryClient, playlistId: string) {
+  const queryKey = playlistKeys.detail(playlistId);
+  // Mutation replies may arrive out of order or replay a cached native snapshot.
+  await queryClient.cancelQueries({ queryKey });
+  void queryClient.invalidateQueries({ queryKey: playlistKeys.lists() });
+  await queryClient.invalidateQueries({ queryKey });
+}
 
 export function useCreatePlaylistMutation() {
   const queryClient = useQueryClient();
@@ -41,10 +51,7 @@ export function useUpdatePlaylistMutation() {
 
   return useMutation({
     mutationFn: updatePlaylist,
-    onSuccess: (data, variables) => {
-      queryClient.invalidateQueries({ queryKey: playlistKeys.lists() });
-      queryClient.setQueryData(playlistKeys.detail(variables.playlistId), data);
-    },
+    onSuccess: (_, { playlistId }) => refreshPlaylist(queryClient, playlistId),
   });
 }
 
@@ -66,10 +73,7 @@ export function usePinPlaylistMutation() {
   return useMutation({
     mutationFn: ({ playlistId, isPinned }: { playlistId: string; isPinned: boolean }) =>
       setPlaylistPinned(playlistId, isPinned),
-    onSuccess: (data, variables) => {
-      queryClient.invalidateQueries({ queryKey: playlistKeys.lists() });
-      queryClient.setQueryData(playlistKeys.detail(variables.playlistId), data);
-    },
+    onSuccess: (_, { playlistId }) => refreshPlaylist(queryClient, playlistId),
   });
 }
 
@@ -77,12 +81,10 @@ export function useAddTracksMutation() {
   const queryClient = useQueryClient();
 
   return useMutation({
-    mutationFn: ({ playlistId, trackIds }: { playlistId: string; trackIds: string[] }) =>
-      addTracksToPlaylist(playlistId, trackIds),
-    onSuccess: (data, variables) => {
-      queryClient.invalidateQueries({ queryKey: playlistKeys.lists() });
-      queryClient.setQueryData(playlistKeys.detail(variables.playlistId), data);
-    },
+    mutationFn: ({ playlistId, trackIds, mutationId }: TrackMutationVariables) =>
+      addTracksToPlaylist(playlistId, trackIds, mutationId),
+    retry: 1,
+    onSettled: (_, __, { playlistId }) => refreshPlaylist(queryClient, playlistId),
   });
 }
 
@@ -90,12 +92,10 @@ export function useRemoveTracksMutation() {
   const queryClient = useQueryClient();
 
   return useMutation({
-    mutationFn: ({ playlistId, trackIds }: { playlistId: string; trackIds: string[] }) =>
-      removeTracksFromPlaylist(playlistId, trackIds),
-    onSuccess: (data, variables) => {
-      queryClient.invalidateQueries({ queryKey: playlistKeys.lists() });
-      queryClient.setQueryData(playlistKeys.detail(variables.playlistId), data);
-    },
+    mutationFn: ({ playlistId, trackIds, mutationId }: TrackMutationVariables) =>
+      removeTracksFromPlaylist(playlistId, trackIds, mutationId),
+    retry: 1,
+    onSettled: (_, __, { playlistId }) => refreshPlaylist(queryClient, playlistId),
   });
 }
 
@@ -112,10 +112,7 @@ export function useRelinkPlaylistTrackMutation() {
       oldTrackId: string;
       newTrackId: string;
     }) => relinkPlaylistTrack(playlistId, oldTrackId, newTrackId),
-    onSuccess: (data, variables) => {
-      queryClient.invalidateQueries({ queryKey: playlistKeys.lists() });
-      queryClient.setQueryData(playlistKeys.detail(variables.playlistId), data);
-    },
+    onSuccess: (_, { playlistId }) => refreshPlaylist(queryClient, playlistId),
   });
 }
 
@@ -123,12 +120,15 @@ export function useReorderPlaylistTracksMutation() {
   const queryClient = useQueryClient();
 
   return useMutation({
-    mutationFn: ({ playlistId, trackIds }: { playlistId: string; trackIds: string[] }) =>
-      reorderPlaylistTracks(playlistId, trackIds),
-    onSuccess: (data, variables) => {
-      queryClient.invalidateQueries({ queryKey: playlistKeys.lists() });
-      queryClient.setQueryData(playlistKeys.detail(variables.playlistId), data);
-    },
+    mutationFn: ({
+      playlistId,
+      expectedTrackIds,
+      trackIds,
+      mutationId,
+    }: TrackMutationVariables & { expectedTrackIds: string[] }) =>
+      reorderPlaylistTracks(playlistId, expectedTrackIds, trackIds, mutationId),
+    retry: 1,
+    onSettled: (_, __, { playlistId }) => refreshPlaylist(queryClient, playlistId),
   });
 }
 
@@ -137,10 +137,7 @@ export function useSyncPlaylistMutation() {
 
   return useMutation({
     mutationFn: syncPlaylist,
-    onSuccess: (data, playlistId) => {
-      queryClient.invalidateQueries({ queryKey: playlistKeys.lists() });
-      queryClient.setQueryData(playlistKeys.detail(playlistId), data);
-    },
+    onSuccess: (_, playlistId) => refreshPlaylist(queryClient, playlistId),
   });
 }
 
@@ -149,9 +146,6 @@ export function useRemoveMissingTracksMutation() {
 
   return useMutation({
     mutationFn: removeMissingFromPlaylist,
-    onSuccess: (data, playlistId) => {
-      queryClient.invalidateQueries({ queryKey: playlistKeys.lists() });
-      queryClient.setQueryData(playlistKeys.detail(playlistId), data);
-    },
+    onSuccess: (_, playlistId) => refreshPlaylist(queryClient, playlistId),
   });
 }

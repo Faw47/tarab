@@ -1,4 +1,3 @@
-export const MAIN_WINDOW_LABEL = 'main' as const;
 export const MINI_WINDOW_LABEL = 'mini-player' as const;
 
 export const EVENT_DESKTOP_CONTROL_ACTION = 'desktop-control-action' as const;

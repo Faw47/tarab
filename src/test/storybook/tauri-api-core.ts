@@ -13,6 +13,7 @@ export const invoke = async <T>(command: string): Promise<T> => {
     case 'set_playback_speed':
     case 'revoke_library_grant':
     case 'plugin:log|log':
+    case 'plugin:mini-player|send_intent':
       return undefined as T;
     case 'get_cover_art':
       return null as T;

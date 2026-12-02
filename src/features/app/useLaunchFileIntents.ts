@@ -24,6 +24,7 @@ const toTrack = (metadata: Awaited<ReturnType<typeof getTrackMetadata>>): Track 
   artist: metadata.artist,
   albumArtist: metadata.album_artist,
   album: metadata.album,
+  genres: metadata.genres,
   year: metadata.year,
   trackNumber: metadata.track_number,
   discNumber: metadata.disc_number,
@@ -47,32 +48,36 @@ export function useLaunchFileIntents({
   const [pending, setPending] = useState<LaunchFileIntent[]>([]);
   const [resolving, setResolving] = useState(false);
   const resolvingRef = useRef(false);
+  const listRequest = useRef(0);
   const current = pending[0] ?? null;
 
-  const addIntent = useCallback((intent: LaunchFileIntent) => {
-    setPending((items) =>
-      items.some((item) => item.id === intent.id) ? items : [...items, intent],
-    );
+  const refreshPending = useCallback(async () => {
+    const request = ++listRequest.current;
+    try {
+      const intents = await listLaunchFileIntents();
+      if (request !== listRequest.current) return;
+      setPending((items) => {
+        const remaining = new Map(intents.map((intent) => [intent.id, intent]));
+        return [...items.filter((intent) => remaining.delete(intent.id)), ...remaining.values()];
+      });
+    } catch (error) {
+      if (request === listRequest.current) {
+        reportError('Failed to load file-open requests', { source: 'file-open', error });
+      }
+    }
   }, []);
 
   useEffect(() => {
-    let cancelled = false;
-    void listLaunchFileIntents()
-      .then((items) => {
-        if (!cancelled) setPending(items);
-      })
-      .catch((error) => {
-        reportError('Failed to load file-open requests', { source: 'file-open', error });
-      });
+    void refreshPending();
     return () => {
-      cancelled = true;
+      listRequest.current += 1;
     };
-  }, []);
+  }, [refreshPending]);
 
-  useTauriEvent<LaunchFileIntent>(
+  useTauriEvent(
     'launch-file-intent',
-    (event) => addIntent(event.payload),
-    [addIntent],
+    () => void refreshPending(),
+    [refreshPending],
     (error) => {
       reportError('Tarab cannot receive files opened from your file manager', {
         source: 'file-open',
@@ -81,17 +86,23 @@ export function useLaunchFileIntents({
     },
   );
 
-  const finishCurrent = useCallback(() => {
-    setPending((items) => items.slice(1));
-  }, []);
+  const finish = useCallback(
+    (id: string) => {
+      setPending((items) => items.filter((item) => item.id !== id));
+      void refreshPending();
+    },
+    [refreshPending],
+  );
 
   const resolve = useCallback(
     async (action: LaunchFileIntentAction) => {
       if (!current || resolvingRef.current) return;
       resolvingRef.current = true;
       setResolving(true);
+      let consumed = false;
       try {
         const resolved = await resolveLaunchFileIntent(current.id, action);
+        consumed = true;
         if (!resolved) return;
         if (resolved.libraryGrant) {
           const grants = await listLibraryGrants();
@@ -103,20 +114,21 @@ export function useLaunchFileIntents({
       } catch (error) {
         reportError('Failed to open the selected audio file', { source: 'file-open', error });
       } finally {
+        // Failed authorization leaves the native request pending for Play once or Cancel.
+        if (consumed) finish(current.id);
         resolvingRef.current = false;
         setResolving(false);
-        finishCurrent();
       }
     },
-    [current, finishCurrent, scanFolder, setLibraryFolders],
+    [current, finish, scanFolder, setLibraryFolders],
   );
 
   return useMemo(() => {
     if (!current) return null;
     return {
       title: 'Open audio file',
-      message: `How should Tarab open “${current.displayName}”?`,
-      detail: `Folder: ${current.folderName}`,
+      message: `How should Tarab open “${current.displayName}”? Importing adds the folder below to your library.`,
+      detail: current.folderPath,
       confirmLabel: 'Play once',
       secondaryLabel: 'Import folder',
       cancelLabel: 'Cancel',

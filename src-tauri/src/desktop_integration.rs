@@ -24,7 +24,7 @@ const TRAY_ICON_ID: &str = "desktop-status-icon";
 #[cfg(target_os = "macos")]
 const MACOS_TRAY_ICON_RGBA: &[u8] = include_bytes!("../icons/tray-headphones-template.rgba");
 
-const EVENT_DESKTOP_CONTROL_ACTION: &str = "desktop-control-action";
+pub(crate) const EVENT_DESKTOP_CONTROL_ACTION: &str = "desktop-control-action";
 
 const MENU_PLAY_PAUSE_ID: &str = "desktop.menu.play-pause";
 const MENU_NEXT_ID: &str = "desktop.menu.next";
@@ -35,6 +35,7 @@ const MENU_VIEW_SHOW_MAIN_ID: &str = "desktop.menu.view.show-main";
 const MENU_VIEW_TOGGLE_MINI_ID: &str = "desktop.menu.view.toggle-mini";
 const MENU_WINDOW_SHOW_MAIN_ID: &str = "desktop.menu.window.show-main";
 const MENU_QUIT_ID: &str = "desktop.menu.quit";
+pub(crate) const MACOS_MENU_QUIT_ID: &str = "quit";
 const MENU_HELP_ID: &str = "help.help";
 
 const TRAY_TRACK_LABEL_ID: &str = "desktop.tray.track-label";
@@ -182,7 +183,11 @@ pub fn setup(app: &mut tauri::App<Wry>) -> Result<(), Box<dyn std::error::Error>
 
     app_handle.on_menu_event(|app, event| {
         if let Some(action) = desktop_action_for_menu_id(event.id().as_ref()) {
-            emit_desktop_control_action(app, action);
+            if action == DesktopControlAction::Quit {
+                app.exit(0);
+            } else {
+                emit_desktop_control_action(app, action);
+            }
         } else if cfg!(not(target_os = "macos")) {
             // The macOS menu already forwards help.help from macos_menu.rs.
             if let Some(action) = native_menu_action_for_menu_id(event.id().as_ref()) {
@@ -207,7 +212,10 @@ pub fn should_hide_main_window_on_close(app: &AppHandle<Wry>) -> bool {
     };
 
     let native_ui = desktop_state.native_ui.lock().clone();
-    if !native_ui.status_icon_enabled || !native_ui.hide_to_status_icon_on_close {
+    if desktop_state.tray_handles.is_none()
+        || !native_ui.status_icon_enabled
+        || !native_ui.hide_to_status_icon_on_close
+    {
         return false;
     }
 
@@ -308,12 +316,6 @@ pub fn desktop_toggle_mini_window(app: AppHandle) -> Result<(), String> {
 #[tauri::command]
 pub fn desktop_focus_main_window(app: AppHandle) -> Result<(), String> {
     focus_main_window(&app)
-}
-
-#[tauri::command]
-pub fn desktop_quit_application(app: AppHandle) -> Result<(), String> {
-    app.exit(0);
-    Ok(())
 }
 
 #[tauri::command]
@@ -760,7 +762,7 @@ fn desktop_action_for_menu_id(id: &str) -> Option<DesktopControlAction> {
         MENU_TOGGLE_MINI_ID | MENU_VIEW_TOGGLE_MINI_ID | TRAY_TOGGLE_MINI_ID => {
             Some(DesktopControlAction::ToggleMini)
         }
-        MENU_QUIT_ID | TRAY_QUIT_ID => Some(DesktopControlAction::Quit),
+        MENU_QUIT_ID | TRAY_QUIT_ID | MACOS_MENU_QUIT_ID => Some(DesktopControlAction::Quit),
         _ => None,
     }
 }
@@ -779,6 +781,17 @@ fn focus_main_window(app: &AppHandle<Wry>) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn quit_menu_items_use_the_same_desktop_action() {
+        for id in [MENU_QUIT_ID, TRAY_QUIT_ID, "quit"] {
+            assert_eq!(
+                desktop_action_for_menu_id(id),
+                Some(DesktopControlAction::Quit),
+                "quit action for {id}"
+            );
+        }
+    }
 
     #[test]
     fn os_stop_button_pauses_playback() {

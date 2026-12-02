@@ -1,11 +1,14 @@
 use super::*;
+use symphonia::core::codecs::CODEC_TYPE_OPUS;
 
 pub(super) struct PlaybackStart<'a> {
     pub(super) file_path: &'a str,
+    pub(super) resolved_path: &'a Path,
     pub(super) duration: f64,
     pub(super) start_secs: f64,
     pub(super) generation: u64,
     pub(super) initial_volume: Option<f32>,
+    pub(super) initially_paused: bool,
 }
 
 const MAX_REFILL_ATTEMPTS: usize = 64;
@@ -13,20 +16,35 @@ const MIN_AUDIO_SAMPLE_RATE: u32 = 8_000;
 const MAX_AUDIO_SAMPLE_RATE: u32 = 384_000;
 pub(super) const MAX_DECODED_SAMPLES_PER_PACKET: usize = 16_777_216;
 
+type ProbedDecoder = (Box<dyn FormatReader>, Box<dyn SymphoniaDecoder>);
 type OpenedDecoder = (Box<dyn FormatReader>, Box<dyn SymphoniaDecoder>, f64);
 
-fn open_decoder_for_file(file_path: &str) -> Result<OpenedDecoder, String> {
-    crate::parse_guard::guard(file_path, || open_decoder_for_file_unguarded(file_path))?
+fn open_decoder_for_file(file_path: &Path) -> Result<OpenedDecoder, String> {
+    crate::parse_guard::guard(&file_path.to_string_lossy(), || {
+        open_decoder_for_file_unguarded(file_path)
+    })?
 }
 
-fn open_decoder_for_file_unguarded(file_path: &str) -> Result<OpenedDecoder, String> {
-    let file = File::open(file_path).map_err(|e| format!("open error: {}", e))?;
+fn open_decoder_for_file_unguarded(file_path: &Path) -> Result<OpenedDecoder, String> {
+    let (reader, decoder) = probe_audio_decoder(file_path)?;
+    let params = decoder.codec_params();
+    let duration = if let (Some(time_base), Some(frames)) = (params.time_base, params.n_frames) {
+        let frames = frames.saturating_sub(opus::pre_skip(params).unwrap_or(0));
+        let time = time_base.calc_time(frames);
+        time.seconds as f64 + time.frac
+    } else {
+        // Without a frame count, near-end detection (gapless and crossfade) needs an estimate.
+        crate::metadata::probe_duration_secs(file_path).unwrap_or(0.0)
+    };
+    Ok((reader, decoder, duration))
+}
+
+fn probe_audio_decoder(file_path: &Path) -> Result<ProbedDecoder, String> {
+    let file =
+        crate::file_ops::open_resolved_file(file_path).map_err(|e| format!("open error: {e}"))?;
     let mss = MediaSourceStream::new(Box::new(file), Default::default());
     let mut hint = Hint::new();
-    if let Some(ext) = std::path::Path::new(file_path)
-        .extension()
-        .and_then(|e| e.to_str())
-    {
+    if let Some(ext) = file_path.extension().and_then(|e| e.to_str()) {
         hint.with_extension(ext);
     }
 
@@ -40,39 +58,76 @@ fn open_decoder_for_file_unguarded(file_path: &str) -> Result<OpenedDecoder, Str
             },
             &MetadataOptions::default(),
         )
-        .map_err(|e| format!("probe error: {}", e))?;
+        .map_err(|error| {
+            if file_path
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("wma"))
+            {
+                "Tarab does not support WMA audio.".to_string()
+            } else {
+                format!("Could not open the audio format: {error}")
+            }
+        })?;
     let reader = probed.format;
     let track = reader
         .default_track()
         .ok_or_else(|| "no default track".to_string())?;
-    let decoder = symphonia::default::get_codecs()
-        .make(&track.codec_params, &DecoderOptions::default())
-        .map_err(|e| format!("decoder error: {}", e))?;
-
-    let duration = if let (Some(tb), Some(frames)) =
-        (track.codec_params.time_base, track.codec_params.n_frames)
-    {
-        let t = tb.calc_time(frames);
-        // `frac` is already a fraction of a second.
-        t.seconds as f64 + t.frac
+    let decoder = if track.codec_params.codec == CODEC_TYPE_OPUS {
+        opus::OggOpusDecoder::try_new(&track.codec_params, &DecoderOptions::default())
+            .map(|decoder| Box::new(decoder) as Box<dyn SymphoniaDecoder>)
     } else {
-        // Without a frame count, near-end detection (gapless and crossfade) needs an estimate.
-        crate::metadata::probe_duration_secs(file_path).unwrap_or(0.0)
-    };
+        symphonia::default::get_codecs().make(&track.codec_params, &DecoderOptions::default())
+    }
+    .map_err(|error| format!("Could not decode the audio format: {error}"))?;
+    Ok((reader, decoder))
+}
 
-    Ok((reader, decoder, duration))
+pub(crate) fn check_playable_audio(file_path: &Path) -> Result<(), String> {
+    crate::parse_guard::guard(&file_path.to_string_lossy(), || {
+        let (format, decoder) = probe_audio_decoder(file_path)?;
+        unboosted_ready_source(file_path, format, decoder).map(drop)
+    })?
+}
+
+pub(crate) fn open_waveform_source(
+    file_path: &Path,
+) -> Result<(impl Source<Item = f32>, f64), String> {
+    let (format, decoder, duration) = open_decoder_for_file(file_path)?;
+    Ok((
+        unboosted_ready_source(file_path, format, decoder)?,
+        duration,
+    ))
+}
+
+fn unboosted_ready_source(
+    file_path: &Path,
+    format: Box<dyn FormatReader>,
+    decoder: Box<dyn SymphoniaDecoder>,
+) -> Result<SymphoniaSource, String> {
+    let mut source = SymphoniaSource::new(
+        decoder,
+        format,
+        BoosterGain::new(1.0),
+        Arc::new(AtomicU64::new(0)),
+        file_path.to_string_lossy().into_owned(),
+    )
+    .ok_or_else(|| "The audio format has no channels or sample rate".to_string())?;
+    source
+        .refill()
+        .ok_or_else(|| "The file contains no playable audio".to_string())?;
+    Ok(source)
 }
 
 /// Runs on the audio command thread. Opening, seeking (container index parsing) and packet
 /// skipping are guarded as one unit: a parser panic here would otherwise end that thread and leave
 /// playback dead for the rest of the session.
 pub(super) fn prepare_source(
-    file_path: &str,
+    file_path: &Path,
     requested_start: f64,
     state: &Arc<Mutex<PlaybackState>>,
     emitted_samples: &Arc<AtomicU64>,
 ) -> Result<(SymphoniaSource, f64, f64), String> {
-    crate::parse_guard::guard(file_path, || {
+    crate::parse_guard::guard(&file_path.to_string_lossy(), || {
         prepare_source_with_seek(
             file_path,
             requested_start,
@@ -85,8 +140,23 @@ pub(super) fn prepare_source(
 
 type SeekFn = fn(&mut dyn SymphoniaDecoder, &mut dyn FormatReader, f64) -> Result<u64, String>;
 
+/// Check that the decoder can produce samples before replacing the current source.
+pub(super) fn prepare_playback_source(
+    file_path: &Path,
+    requested_start: f64,
+    state: &Arc<Mutex<PlaybackState>>,
+    emitted_samples: &Arc<AtomicU64>,
+) -> Result<(SymphoniaSource, f64, f64), String> {
+    let (mut source, duration, actual_start) =
+        prepare_source(file_path, requested_start, state, emitted_samples)?;
+    source
+        .refill()
+        .ok_or_else(|| "No playable audio at the start position".to_string())?;
+    Ok((source, duration, actual_start))
+}
+
 fn prepare_source_with_seek(
-    file_path: &str,
+    file_path: &Path,
     requested_start: f64,
     state: &Arc<Mutex<PlaybackState>>,
     emitted_samples: &Arc<AtomicU64>,
@@ -107,15 +177,22 @@ fn prepare_source_with_seek(
                 // up to the target instead of restarting the track at 0:00.
                 eprintln!(
                     "Seek to {} failed for {} ({}); skipping packets from the start",
-                    actual_start, file_path, seek_err
+                    actual_start,
+                    file_path.display(),
+                    seek_err
                 );
                 let reopened = open_decoder_for_file(file_path)?;
                 format = reopened.0;
                 decoder = reopened.1;
                 duration = reopened.2;
-                start = skip_packets_to(format.as_mut(), actual_start).map_err(|err| {
-                    format!("seek failed ({}) and fallback failed ({})", seek_err, err)
-                })?;
+                let params = decoder.codec_params();
+                if let (Some(time_base), Some(_)) = (params.time_base, opus::pre_skip(params)) {
+                    start.skip_frames = time_base.calc_timestamp(Time::from(actual_start));
+                } else {
+                    start = skip_packets_to(format.as_mut(), actual_start).map_err(|err| {
+                        format!("seek failed ({}) and fallback failed ({})", seek_err, err)
+                    })?;
+                }
             }
         }
     }
@@ -125,7 +202,7 @@ fn prepare_source_with_seek(
         format,
         state.lock().booster.clone(),
         emitted_samples.clone(),
-        file_path.to_string(),
+        file_path.to_string_lossy().into_owned(),
     )
     .ok_or_else(|| "missing channels or sample rate in codec params".to_string())?;
     source.pending_packet = start.packet;
@@ -186,6 +263,30 @@ fn seek_decoder(
     position_secs: f64,
 ) -> Result<u64, String> {
     let timing = default_track_timing(format)?;
+    let params = decoder.codec_params();
+    if let Some(pre_skip) = opus::pre_skip(params) {
+        let target_frames = timing.time_base.calc_timestamp(Time::from(position_secs));
+        // RFC 7845 recommends decoding at least 80 ms before the target after a seek.
+        let preroll = 3_840;
+        if target_frames <= preroll || params.delay.map(u64::from) != Some(pre_skip) {
+            // The freshly opened decoder can discard frames from the start. This also avoids
+            // relying on Symphonia's seek timestamps on a stream with an inferred first-page trim.
+            return Ok(target_frames);
+        }
+        let audible_start = params.start_ts.saturating_add(pre_skip);
+        let target = audible_start.saturating_add(target_frames);
+        let seeked = format
+            .seek(
+                SeekMode::Accurate,
+                SeekTo::TimeStamp {
+                    ts: target - preroll,
+                    track_id: timing.track_id,
+                },
+            )
+            .map_err(|error| format!("seek error: {error}"))?;
+        decoder.reset();
+        return Ok(target.saturating_sub(seeked.actual_ts.max(audible_start)));
+    }
     let seeked = format
         .seek(
             SeekMode::Accurate,
@@ -238,16 +339,20 @@ pub(super) fn play_with_source(
     stream_handle: &OutputStreamHandle,
     source: SymphoniaSource,
     state: &Arc<Mutex<PlaybackState>>,
+    active_counter: &Arc<Mutex<Arc<AtomicU64>>>,
     start: PlaybackStart<'_>,
 ) -> Option<Sink> {
     let sink = Sink::try_new(stream_handle).ok()?;
     let channels = source.channels();
     let sample_rate = source.sample_rate();
+    let emitted_samples = source.emitted_samples.clone();
     {
         let s = state.lock();
         sink.set_volume(start.initial_volume.unwrap_or(s.volume).clamp(0.0, 1.0));
         sink.set_speed(s.speed);
     }
+    // Stage even a very short source before the mixer can drain the sink.
+    sink.pause();
 
     sink.append(source);
     if sink.len() == 0 {
@@ -256,15 +361,20 @@ pub(super) fn play_with_source(
 
     {
         let mut s = state.lock();
+        set_active_counter(active_counter, emitted_samples);
         s.current_file = Some(start.file_path.to_string());
+        s.resolved_file = Some(start.resolved_path.to_path_buf());
         s.generation = start.generation;
         s.duration = start.duration;
         s.start_position = start.start_secs;
         s.position_sample_rate = sample_rate;
         s.position_channels = channels;
         s.is_playing = true;
-        s.is_paused = false;
+        s.is_paused = start.initially_paused;
         s.warned_near_end = false;
+    }
+    if !start.initially_paused {
+        sink.play();
     }
     Some(sink)
 }
@@ -272,6 +382,7 @@ pub(super) fn play_with_source(
 pub(super) struct SymphoniaSource {
     decoder: Box<dyn SymphoniaDecoder>,
     format: Box<dyn FormatReader>,
+    track_id: u32,
     booster: BoosterGain,
     emitted_samples: Arc<AtomicU64>,
     file_path: String,
@@ -297,10 +408,12 @@ impl SymphoniaSource {
     ) -> Option<Self> {
         let channels = decoder.codec_params().channels?.count() as u16;
         let sample_rate = decoder.codec_params().sample_rate?;
+        let track_id = format.default_track()?.id;
 
         Some(Self {
             decoder,
             format,
+            track_id,
             booster,
             emitted_samples,
             file_path,
@@ -341,6 +454,9 @@ impl SymphoniaSource {
                 }
             };
 
+            if packet.track_id() != self.track_id {
+                continue;
+            }
             let decoded =
                 match crate::parse_guard::guard(&self.file_path, || self.decoder.decode(&packet)) {
                     Ok(result) => result,
@@ -350,6 +466,7 @@ impl SymphoniaSource {
                     }
                 };
             match decoded {
+                Ok(decoded) if decoded.frames() == 0 => continue,
                 Ok(decoded) => {
                     if let Some((chans, rate)) =
                         convert_to_f32(decoded, &mut self.scratch, &mut self.buffer)
@@ -390,9 +507,9 @@ impl Iterator for SymphoniaSource {
             self.refill()?;
         }
 
-        let mut sample = *self.buffer.get(self.buf_pos)?;
+        let sample = *self.buffer.get(self.buf_pos)?;
         self.buf_pos += 1;
-        sample = (sample * self.booster.get()).clamp(-1.0, 1.0);
+        let sample = self.booster.apply(sample);
         self.emitted_samples.fetch_add(1, Ordering::Relaxed);
         Some(sample)
     }
@@ -543,7 +660,29 @@ mod tests {
             .unwrap_or_default();
         let path = std::env::temp_dir().join(format!("tarab-source-{name}-{nonce}.wav"));
         std::fs::write(&path, stereo_wav(frames)).expect("write wav");
-        path
+        std::fs::canonicalize(path).expect("resolved fixture path")
+    }
+
+    #[test]
+    fn source_start_requires_playable_samples() {
+        let path = write_temp_wav("header-only", 32);
+        std::fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_len(44)
+            .unwrap();
+        let result = prepare_playback_source(
+            &path,
+            0.0,
+            &Arc::new(Mutex::new(PlaybackState::default())),
+            &Arc::new(AtomicU64::new(0)),
+        );
+        let _ = std::fs::remove_file(&path);
+        assert!(
+            result.is_err(),
+            "a container header alone is insufficient to start playback"
+        );
     }
 
     #[test]
@@ -552,8 +691,7 @@ mod tests {
         let state = Arc::new(Mutex::new(PlaybackState::default()));
         let counter = Arc::new(AtomicU64::new(0));
         let (source, _, _) =
-            prepare_source(path.to_str().expect("utf-8 path"), 0.0, &state, &counter)
-                .expect("prepare source");
+            prepare_playback_source(&path, 0.0, &state, &counter).expect("prepare source");
 
         let samples: Vec<f32> = source.collect();
         let _ = std::fs::remove_file(&path);
@@ -564,6 +702,50 @@ mod tests {
             assert!((pair[0] - expected).abs() < 1e-6, "left sample {frame}");
             assert!((pair[1] + expected).abs() < 1e-6, "right sample {frame}");
         }
+    }
+
+    #[test]
+    fn booster_amplifies_quiet_samples_and_softens_peaks_without_flattening_them() {
+        let path = write_temp_wav("boost", 8000);
+        let state = Arc::new(Mutex::new(PlaybackState::default()));
+        let counter = Arc::new(AtomicU64::new(0));
+        let (source, _, _) =
+            prepare_playback_source(&path, 0.0, &state, &counter).expect("prepare source");
+
+        state.lock().booster.set(2.0);
+        let samples: Vec<_> = source.collect();
+        let _ = std::fs::remove_file(&path);
+
+        assert_eq!(samples[2048 * 2], 0.5);
+        let lower_peak = samples[4500 * 2];
+        let upper_peak = samples[7500 * 2];
+        assert!(
+            lower_peak < upper_peak && upper_peak <= 1.0,
+            "expected distinct bounded peaks, got {lower_peak} and {upper_peak}"
+        );
+        assert_eq!(samples[7500 * 2 + 1], -upper_peak);
+    }
+
+    #[test]
+    fn playback_ignores_packets_belonging_to_another_track() {
+        let path = write_temp_wav("selected-track", 32);
+        let state = Arc::new(Mutex::new(PlaybackState::default()));
+        let counter = Arc::new(AtomicU64::new(0));
+        let (mut source, _, _) =
+            prepare_source(&path, 0.0, &state, &counter).expect("prepare source");
+
+        let other_track = source.format.default_track().expect("selected track").id ^ 1;
+        source.pending_packet = Some(Packet::new_from_slice(
+            other_track,
+            0,
+            1,
+            &[0xff, 0x7f, 0xff, 0x7f],
+        ));
+        let samples: Vec<_> = source.collect();
+        let _ = std::fs::remove_file(&path);
+
+        assert_eq!(samples.len(), 64);
+        assert_eq!(samples.first(), Some(&0.0));
     }
 
     fn first_frame_value(source: &mut SymphoniaSource) -> f32 {
@@ -577,8 +759,7 @@ mod tests {
         let state = Arc::new(Mutex::new(PlaybackState::default()));
         let counter = Arc::new(AtomicU64::new(0));
         let (mut source, _, actual_start) =
-            prepare_source(path.to_str().expect("utf-8 path"), 0.5123, &state, &counter)
-                .expect("prepare source");
+            prepare_source(&path, 0.5123, &state, &counter).expect("prepare source");
         let frame = first_frame_value(&mut source);
         let _ = std::fs::remove_file(&path);
 
@@ -600,14 +781,9 @@ mod tests {
         let path = write_temp_wav("fallback", 8000);
         let state = Arc::new(Mutex::new(PlaybackState::default()));
         let counter = Arc::new(AtomicU64::new(0));
-        let (mut source, _, actual_start) = prepare_source_with_seek(
-            path.to_str().expect("utf-8 path"),
-            0.75,
-            &state,
-            &counter,
-            unseekable,
-        )
-        .expect("prepare source");
+        let (mut source, _, actual_start) =
+            prepare_source_with_seek(&path, 0.75, &state, &counter, unseekable)
+                .expect("prepare source");
         let frame = first_frame_value(&mut source);
         let remaining = source.count() + 1;
         let _ = std::fs::remove_file(&path);
@@ -631,13 +807,7 @@ mod tests {
         let path = write_temp_wav("past-end", 800);
         let state = Arc::new(Mutex::new(PlaybackState::default()));
         let counter = Arc::new(AtomicU64::new(0));
-        let prepared = prepare_source_with_seek(
-            path.to_str().expect("utf-8 path"),
-            5.0,
-            &state,
-            &counter,
-            unseekable,
-        );
+        let prepared = prepare_source_with_seek(&path, 5.0, &state, &counter, unseekable);
         let _ = std::fs::remove_file(&path);
 
         let (source, _, _) = prepared.expect("an exhausted source, not an error");
@@ -663,13 +833,49 @@ mod tests {
     #[test]
     fn decoder_duration_keeps_the_fractional_second() {
         let path = write_temp_wav("duration", 8004);
-        let opened = open_decoder_for_file(path.to_str().expect("utf-8 path"));
-        let estimated = crate::metadata::probe_duration_secs(path.to_str().expect("utf-8 path"));
+        let opened = open_decoder_for_file(&path);
+        let estimated = crate::metadata::probe_duration_secs(&path);
         let _ = std::fs::remove_file(&path);
 
         let duration = opened.expect("open").2;
         assert!((duration - 1.0005).abs() < 1e-9, "duration {duration}");
         assert!(estimated.is_some_and(|secs| (secs - 1.0).abs() < 0.01));
+    }
+
+    #[test]
+    fn ogg_opus_playback_trims_pre_skip_and_final_padding() {
+        // Both fixtures are stereo 48 kHz sine waves encoded with ffmpeg/libopus.
+        // The short track puts all its audio in the first (and final) Ogg audio page.
+        let state = Arc::new(Mutex::new(PlaybackState::default()));
+        let counter = Arc::new(AtomicU64::new(0));
+        for (name, frames) in [
+            ("stereo-100ms-opus.ogg", 4800),
+            ("stereo-1050ms.opus", 50_400),
+        ] {
+            let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/fixtures")
+                .join(name);
+            let (source, duration, _) =
+                prepare_playback_source(&path, 0.0, &state, &counter).expect("open Opus");
+            assert_eq!(source.channels(), 2);
+            assert_eq!(source.sample_rate(), 48_000);
+            assert!((duration - frames as f64 / 48_000.0).abs() < 1e-9);
+            let samples: Vec<_> = source.collect();
+            assert_eq!(samples.len(), frames * 2);
+            assert!(samples.iter().any(|sample| sample.abs() > 0.01));
+        }
+    }
+
+    #[test]
+    fn ogg_opus_seek_counts_frames_on_the_audible_timeline() {
+        let state = Arc::new(Mutex::new(PlaybackState::default()));
+        let counter = Arc::new(AtomicU64::new(0));
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/stereo-1050ms.opus");
+        let (source, _, actual_start) =
+            prepare_playback_source(&path, 0.75, &state, &counter).expect("seek Opus");
+
+        assert_eq!(actual_start, 0.75);
+        assert_eq!(source.count(), 14_400 * 2);
     }
 
     #[test]
@@ -679,8 +885,7 @@ mod tests {
         let state = Arc::new(Mutex::new(PlaybackState::default()));
         let counter = Arc::new(AtomicU64::new(0));
         let (mut source, _, _) =
-            prepare_source(path.to_str().expect("utf-8 path"), 0.0, &state, &counter)
-                .expect("prepare source");
+            prepare_source(&path, 0.0, &state, &counter).expect("prepare source");
 
         let guard = state.lock();
         let (done_tx, done_rx) = mpsc::channel();

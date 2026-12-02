@@ -69,14 +69,18 @@ export async function setPlaylistPinned(playlistId: string, isPinned: boolean) {
 export async function addTracksToPlaylist(
   playlistId: string,
   trackIds: string[],
-  mutationId?: string,
+  mutationId: string,
 ) {
   const raw = await tauriAddTracksToPlaylist(playlistId, trackIds, mutationId);
   return PlaylistMutationResultSchema.parse(raw);
 }
 
-export async function removeTracksFromPlaylist(playlistId: string, trackIds: string[]) {
-  const raw = await tauriRemoveTracksFromPlaylist(playlistId, trackIds);
+export async function removeTracksFromPlaylist(
+  playlistId: string,
+  trackIds: string[],
+  mutationId: string,
+) {
+  const raw = await tauriRemoveTracksFromPlaylist(playlistId, trackIds, mutationId);
   return PlaylistMutationResultSchema.parse(raw);
 }
 
@@ -91,10 +95,11 @@ export async function relinkPlaylistTrack(
 
 export async function reorderPlaylistTracks(
   playlistId: string,
+  expectedTrackIds: string[],
   trackIds: string[],
-  mutationId?: string,
+  mutationId: string,
 ) {
-  const raw = await tauriReorderPlaylistTracks(playlistId, trackIds, mutationId);
+  const raw = await tauriReorderPlaylistTracks(playlistId, expectedTrackIds, trackIds, mutationId);
   return PlaylistMutationResultSchema.parse(raw);
 }
 

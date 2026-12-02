@@ -1,4 +1,5 @@
 use parking_lot::Mutex;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
 
@@ -19,11 +20,35 @@ impl BoosterGain {
     pub fn set(&self, level: f32) {
         self.0.store(level.to_bits(), Ordering::Relaxed);
     }
+
+    pub(super) fn apply(&self, sample: f32) -> f32 {
+        if !sample.is_finite() {
+            return 0.0;
+        }
+        let gain = self.get();
+        if gain == 1.0 {
+            return sample.clamp(-1.0, 1.0);
+        }
+
+        let amplified = sample * gain;
+        let magnitude = amplified.abs();
+        // Start compressing peaks earlier as gain rises. The curve matches the linear region's
+        // slope at the knee and approaches full scale smoothly.
+        let headroom = (gain - 1.0) * 0.25;
+        let knee = 1.0 - headroom;
+        let above_knee = magnitude - knee;
+        if above_knee <= 0.0 {
+            return amplified;
+        }
+        let peak = 1.0 - headroom * (headroom / (headroom + above_knee));
+        peak.copysign(amplified)
+    }
 }
 
 pub struct PlaybackState {
     pub generation: u64,
     pub current_file: Option<String>,
+    pub(super) resolved_file: Option<PathBuf>,
     pub duration: f64,
     pub start_position: f64,
     pub position_sample_rate: u32,
@@ -42,6 +67,7 @@ impl Default for PlaybackState {
         Self {
             generation: 0,
             current_file: None,
+            resolved_file: None,
             duration: 0.0,
             start_position: 0.0,
             position_sample_rate: 0,
@@ -54,6 +80,21 @@ impl Default for PlaybackState {
             is_playing: false,
             warned_near_end: false,
         }
+    }
+}
+
+impl PlaybackState {
+    pub(super) fn clear_source(&mut self, generation: u64) {
+        self.generation = generation;
+        self.current_file = None;
+        self.resolved_file = None;
+        self.duration = 0.0;
+        self.start_position = 0.0;
+        self.position_sample_rate = 0;
+        self.position_channels = 0;
+        self.is_playing = false;
+        self.is_paused = false;
+        self.warned_near_end = false;
     }
 }
 

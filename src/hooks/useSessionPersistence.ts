@@ -18,6 +18,7 @@ export function useSessionPersistence(
       currentTime,
       currentTrack,
       volume,
+      boosterLevel,
       isPlaying: stateIsPlaying,
       queue,
       queueIndex,
@@ -41,6 +42,7 @@ export function useSessionPersistence(
       currentTime: clampedTime,
       playbackSpeed,
       volume,
+      boosterLevel,
       wasPlaying: stateIsPlaying,
       shuffleEnabled,
       loopMode,
@@ -56,13 +58,21 @@ export function useSessionPersistence(
   }, [currentView, albumDetails?.album, albumDetails?.artist]);
 
   const flushSessionSave = useCallback(async () => {
+    if (sessionSaveTimeoutRef.current !== null) {
+      clearTimeout(sessionSaveTimeoutRef.current);
+      sessionSaveTimeoutRef.current = null;
+    }
+    if (!isPlayerStateHydrated()) return false;
+
     const payload = buildSessionPayload();
     lastSessionSaveRef.current = Date.now();
     lastSavedPositionRef.current = payload.currentTime;
     try {
       await savePlayerStateToStore(payload);
+      return true;
     } catch (err) {
       console.error('Failed to save playback session:', err);
+      return false;
     }
   }, [buildSessionPayload]);
 
@@ -70,20 +80,15 @@ export function useSessionPersistence(
     (immediate = false) => {
       if (!isPlayerStateHydrated()) return;
       if (immediate) {
-        if (sessionSaveTimeoutRef.current) {
-          clearTimeout(sessionSaveTimeoutRef.current);
-          sessionSaveTimeoutRef.current = null;
-        }
-        flushSessionSave();
+        void flushSessionSave();
         return;
       }
-      if (sessionSaveTimeoutRef.current) return;
+      if (sessionSaveTimeoutRef.current !== null) return;
       const now = Date.now();
       const elapsed = now - lastSessionSaveRef.current;
       const delay = elapsed >= 5000 ? 0 : 5000 - elapsed;
       sessionSaveTimeoutRef.current = setTimeout(() => {
-        sessionSaveTimeoutRef.current = null;
-        flushSessionSave();
+        void flushSessionSave();
       }, delay);
     },
     [flushSessionSave],

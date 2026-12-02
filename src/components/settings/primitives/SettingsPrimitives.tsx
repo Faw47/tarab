@@ -332,6 +332,7 @@ export const SettingsSlider = memo(function SettingsSlider({
       onMouseUp={onCommit}
       onTouchEnd={onCommit}
       aria-label={label}
+      aria-valuetext={valueLabel}
       className="block w-full cursor-pointer accent-primary [&::-webkit-slider-runnable-track]:rounded-full [&::-webkit-slider-runnable-track]:bg-white/10"
       style={rangeProgressStyle(value, min, max) as CSSProperties}
     />

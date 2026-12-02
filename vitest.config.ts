@@ -24,8 +24,10 @@ export default defineConfig({
       },
     },
     coverage: {
+      enabled: process.env.TARAB_CI_COVERAGE === '1',
       provider: 'v8',
       reporter: ['text', 'lcov'],
+      include: ['src/**/*.{ts,tsx}'],
       exclude: ['src-tauri/**', '**/*.d.ts', 'src/test/**'],
     },
   },

@@ -9,9 +9,8 @@ describe('parseDeepLink', () => {
     });
   });
 
-  it('accepts an opaque track identifier', () => {
-    const id = 'a'.repeat(64);
-    expect(parseDeepLink(`tarab://open/play?id=${id}`)).toEqual({
+  it.each(['a'.repeat(64), `v2-${'a'.repeat(64)}`])('accepts the playback identifier %s', (id) => {
+    expect(parseDeepLink(`tarab://open/play?id=${id.toUpperCase()}`)).toEqual({
       kind: 'play',
       publicId: id,
     });
@@ -23,6 +22,9 @@ describe('parseDeepLink', () => {
     'tarab://open/search',
     `tarab://open/search?q=${'x'.repeat(201)}`,
     'tarab://open/play?id=/Users/alice/Music/song.mp3',
+    `tarab://open/play?id=v3-${'a'.repeat(64)}`,
+    `tarab://open/play?id=v2-${'a'.repeat(63)}`,
+    `tarab://open/play?id=v2-${'a'.repeat(64)}%0A`,
     'tarab://open/unknown',
   ])('rejects unsupported or unsafe input: %s', (url) => {
     expect(parseDeepLink(url)).toBeNull();

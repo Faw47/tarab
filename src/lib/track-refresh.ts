@@ -1,6 +1,7 @@
 import { getLibraryQueryClient } from '../features/library/queryClientBridge';
 import { libraryKeys } from '../features/library/queryKeys';
 import { getCachedLibraryTracks, updateCachedLibraryTracks } from '../features/library/trackCache';
+import { playlistKeys } from '../features/playlists/queryKeys';
 import { invalidateCoverArtCache } from '../hooks/useCoverArt';
 import { usePlayerStore } from '../store/player-store';
 import { useSettingsStore } from '../store/settings-store';
@@ -65,6 +66,7 @@ export const refreshTracksByFilePaths = async (filePaths: string[]): Promise<voi
       artist: meta.artist || existing?.artist || 'Unknown Artist',
       albumArtist: meta.album_artist ?? existing?.albumArtist ?? null,
       album: meta.album || existing?.album || 'Unknown Album',
+      genres: meta.genres,
       year: meta.year,
       trackNumber: meta.track_number,
       discNumber: meta.disc_number,
@@ -118,6 +120,7 @@ export const refreshTracksByFilePaths = async (filePaths: string[]): Promise<voi
         artist: meta.artist || dbTrack?.artist || 'Unknown Artist',
         albumArtist: meta.album_artist ?? dbTrack?.albumArtist ?? null,
         album: meta.album || dbTrack?.album || 'Unknown Album',
+        genres: meta.genres,
         year: meta.year,
         trackNumber: meta.track_number,
         discNumber: meta.disc_number,
@@ -137,7 +140,12 @@ export const refreshTracksByFilePaths = async (filePaths: string[]): Promise<voi
       };
     });
     await dbUpsertTracks(updates);
-    await queryClient?.invalidateQueries({ queryKey: libraryKeys.searchRoot() });
+    if (queryClient) {
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: libraryKeys.searchRoot() }),
+        queryClient.invalidateQueries({ queryKey: playlistKeys.all }),
+      ]);
+    }
   } catch (err) {
     reportError('Failed to persist refreshed metadata', { source: 'track-refresh', error: err });
   }

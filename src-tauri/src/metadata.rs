@@ -1,17 +1,22 @@
 use base64::{engine::general_purpose::STANDARD, Engine};
-use lofty::file::{TaggedFile, TaggedFileExt};
+use lofty::file::{FileType, TaggedFile, TaggedFileExt};
 use lofty::picture::Picture;
 use lofty::prelude::*;
 use lofty::probe::Probe;
+use lofty::tag::Tag;
 use rayon::{prelude::*, ThreadPool, ThreadPoolBuilder};
 use serde::Serialize;
+use std::collections::HashSet;
+use std::fs::File;
+use std::io::BufReader;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use tauri::async_runtime::spawn_blocking;
 
 use crate::database::SharedDatabase;
 use crate::file_ops::{
-    ensure_existing_path_allowed, ensure_path_allowed_by_state, SharedLibraryRoots,
+    ensure_existing_path_allowed, ensure_path_allowed_by_state, open_resolved_file,
+    SharedLibraryRoots,
 };
 use crate::image_cache::{
     decode_untrusted_image, is_valid_thumbnail_size, ImageCache, SharedImageCache,
@@ -23,6 +28,7 @@ pub struct TrackMetadata {
     pub artist: String,
     pub album_artist: Option<String>,
     pub album: String,
+    pub genres: Vec<String>,
     pub year: Option<i32>,
     pub track_number: Option<u32>,
     pub disc_number: Option<u32>,
@@ -43,6 +49,7 @@ pub struct TrackMetadataWithArt {
     pub artist: String,
     pub album_artist: Option<String>,
     pub album: String,
+    pub genres: Vec<String>,
     pub year: Option<i32>,
     pub track_number: Option<u32>,
     pub disc_number: Option<u32>,
@@ -124,17 +131,21 @@ fn run_with_pool<T: Send>(pool: Option<&ThreadPool>, job: impl FnOnce() -> T + S
 
 /// Estimated duration from the file's audio properties (for example the bitrate of an MP3 with no
 /// frame count). Used by playback when the decoder cannot report the length.
-pub fn probe_duration_secs(file_path: &str) -> Option<f64> {
-    crate::parse_guard::guard(file_path, || probe_duration_secs_unguarded(file_path))
-        .ok()
-        .flatten()
+pub fn probe_duration_secs(file_path: &Path) -> Option<f64> {
+    crate::parse_guard::guard(&file_path.to_string_lossy(), || {
+        probe_duration_secs_unguarded(file_path)
+    })
+    .ok()
+    .flatten()
 }
 
-fn probe_duration_secs_unguarded(file_path: &str) -> Option<f64> {
+fn probe_duration_secs_unguarded(file_path: &Path) -> Option<f64> {
     let options = lofty::config::ParseOptions::new()
         .read_tags(false)
         .read_cover_art(false);
-    let tagged_file = Probe::open(Path::new(file_path))
+    let file = open_resolved_file(file_path).ok()?;
+    let tagged_file = Probe::new(file)
+        .guess_file_type()
         .ok()?
         .options(options)
         .read()
@@ -154,17 +165,45 @@ fn first_picture(file: &TaggedFile) -> Option<&Picture> {
     file.tags().iter().flat_map(|t| t.pictures().iter()).next()
 }
 
-fn extract_metadata_fast(file_path: &str) -> Option<TrackMetadata> {
-    crate::parse_guard::guard(file_path, || extract_metadata_fast_unguarded(file_path))
-        .map_err(|error| eprintln!("{}", error))
-        .ok()
-        .flatten()
+pub(crate) fn read_audio_tags(file: &mut File, path: &Path) -> lofty::error::Result<TaggedFile> {
+    let reader = BufReader::new(file);
+    let probe = match FileType::from_path(path) {
+        Some(file_type) => Probe::with_file_type(reader, file_type),
+        None => Probe::new(reader),
+    };
+    probe.guess_file_type()?.read()
 }
 
-fn extract_metadata_fast_unguarded(file_path: &str) -> Option<TrackMetadata> {
+pub(crate) fn read_resolved_audio_tags(path: &Path) -> Result<TaggedFile, String> {
+    let mut file =
+        open_resolved_file(path).map_err(|error| format!("Failed to open file: {error}"))?;
+    read_audio_tags(&mut file, path).map_err(|error| format!("Failed to read file: {error}"))
+}
+
+pub(crate) fn read_genres(tag: &Tag) -> Vec<String> {
+    let mut seen = HashSet::new();
+    tag.get_strings(&ItemKey::Genre)
+        .flat_map(|value| value.split([';', '\0']))
+        .map(str::trim)
+        .filter(|genre| !genre.is_empty() && seen.insert(genre.to_lowercase()))
+        .map(str::to_owned)
+        .collect()
+}
+
+fn extract_metadata_fast(file_path: &str, resolved: &Path) -> Option<TrackMetadata> {
+    crate::parse_guard::guard(file_path, || {
+        extract_metadata_fast_unguarded(file_path, resolved)
+    })
+    .map_err(|error| eprintln!("{}", error))
+    .ok()
+    .flatten()
+}
+
+fn extract_metadata_fast_unguarded(file_path: &str, resolved: &Path) -> Option<TrackMetadata> {
     let path = Path::new(file_path);
 
-    let tagged_file = Probe::open(path).ok()?.read().ok()?;
+    let mut file = open_resolved_file(resolved).ok()?;
+    let tagged_file = read_audio_tags(&mut file, resolved).ok()?;
 
     let properties = tagged_file.properties();
     let duration_secs = properties.duration().as_secs_f64();
@@ -235,13 +274,14 @@ fn extract_metadata_fast_unguarded(file_path: &str) -> Option<TrackMetadata> {
         .and_then(|e| e.to_str())
         .map(|s| s.to_uppercase())
         .unwrap_or_else(|| "UNKNOWN".to_string());
-    let file_size = std::fs::metadata(path).ok().map(|m| m.len());
+    let file_size = file.metadata().ok().map(|m| m.len());
 
     Some(TrackMetadata {
         title,
         artist,
         album_artist,
         album,
+        genres: tag.map(read_genres).unwrap_or_default(),
         year,
         track_number,
         disc_number,
@@ -258,17 +298,23 @@ fn extract_metadata_fast_unguarded(file_path: &str) -> Option<TrackMetadata> {
 }
 
 // Full metadata extraction with cover art
-fn extract_metadata_with_art(file_path: &str) -> Option<TrackMetadataWithArt> {
-    crate::parse_guard::guard(file_path, || extract_metadata_with_art_unguarded(file_path))
-        .map_err(|error| eprintln!("{}", error))
-        .ok()
-        .flatten()
+fn extract_metadata_with_art(file_path: &str, resolved: &Path) -> Option<TrackMetadataWithArt> {
+    crate::parse_guard::guard(file_path, || {
+        extract_metadata_with_art_unguarded(file_path, resolved)
+    })
+    .map_err(|error| eprintln!("{}", error))
+    .ok()
+    .flatten()
 }
 
-fn extract_metadata_with_art_unguarded(file_path: &str) -> Option<TrackMetadataWithArt> {
+fn extract_metadata_with_art_unguarded(
+    file_path: &str,
+    resolved: &Path,
+) -> Option<TrackMetadataWithArt> {
     let path = Path::new(file_path);
 
-    let tagged_file = Probe::open(path).ok()?.read().ok()?;
+    let mut file = open_resolved_file(resolved).ok()?;
+    let tagged_file = read_audio_tags(&mut file, resolved).ok()?;
 
     let properties = tagged_file.properties();
     let duration_secs = properties.duration().as_secs_f64();
@@ -339,13 +385,14 @@ fn extract_metadata_with_art_unguarded(file_path: &str) -> Option<TrackMetadataW
         .and_then(|e| e.to_str())
         .map(|s| s.to_uppercase())
         .unwrap_or_else(|| "UNKNOWN".to_string());
-    let file_size = std::fs::metadata(path).ok().map(|m| m.len());
+    let file_size = file.metadata().ok().map(|m| m.len());
 
     Some(TrackMetadataWithArt {
         title,
         artist,
         album_artist,
         album,
+        genres: tag.map(read_genres).unwrap_or_default(),
         year,
         track_number,
         disc_number,
@@ -463,22 +510,26 @@ fn ensure_metadata_path_allowed(
     file_path: &str,
     roots: &[PathBuf],
     action: &str,
-) -> Result<(), String> {
-    ensure_existing_path_allowed(Path::new(file_path), roots, action)?;
-    Ok(())
+) -> Result<PathBuf, String> {
+    ensure_existing_path_allowed(Path::new(file_path), roots, action)
 }
 
-fn allowed_metadata_paths(file_paths: Vec<String>, roots: &[PathBuf], action: &str) -> Vec<String> {
+fn allowed_metadata_paths(
+    file_paths: Vec<String>,
+    roots: &[PathBuf],
+    action: &str,
+) -> Vec<(String, PathBuf)> {
     file_paths
         .into_iter()
-        .filter(|path| {
-            if let Err(err) = ensure_metadata_path_allowed(path, roots, action) {
-                eprintln!("Skipped metadata path: {}", err);
-                false
-            } else {
-                true
-            }
-        })
+        .filter_map(
+            |path| match ensure_metadata_path_allowed(&path, roots, action) {
+                Ok(resolved) => Some((path, resolved)),
+                Err(error) => {
+                    eprintln!("Skipped metadata path: {error}");
+                    None
+                }
+            },
+        )
         .collect()
 }
 
@@ -489,11 +540,13 @@ pub async fn get_track_metadata(
 ) -> Result<TrackMetadata, String> {
     let roots_state = roots_state.inner().clone();
     spawn_blocking(move || {
-        {
-            let state = roots_state.read();
-            ensure_path_allowed_by_state(Path::new(&file_path), &state, "read track metadata")?;
-        }
-        extract_metadata_fast(&file_path)
+        let resolved = ensure_path_allowed_by_state(
+            Path::new(&file_path),
+            &roots_state.read(),
+            "read track metadata",
+        )?;
+        crate::audio::check_playable_audio(&resolved)?;
+        extract_metadata_fast(&file_path, &resolved)
             .ok_or_else(|| format!("Failed to read metadata from: {}", file_path))
     })
     .await
@@ -512,7 +565,7 @@ pub async fn get_cover_art_with_blurhash(
     let roots = roots_state.inner().read().roots.clone();
 
     spawn_blocking(move || {
-        ensure_metadata_path_allowed(&file_path, &roots, "read cover art")?;
+        let resolved = ensure_metadata_path_allowed(&file_path, &roots, "read cover art")?;
         let normalized_path = normalize_path(&file_path);
 
         if let Some(hash) = db.get_cover_art_hash(&normalized_path).unwrap_or(None) {
@@ -523,11 +576,7 @@ pub async fn get_cover_art_with_blurhash(
             }
         }
 
-        let path = Path::new(&file_path);
-        let tagged_file = Probe::open(path)
-            .map_err(|e| format!("Failed to open file: {}", e))?
-            .read()
-            .map_err(|e| format!("Failed to read file: {}", e))?;
+        let tagged_file = read_resolved_audio_tags(&resolved)?;
 
         if let Some(picture) = first_picture(&tagged_file) {
             let data = picture.data();
@@ -598,25 +647,25 @@ pub async fn resolve_cover_art(
             }
         }
 
-        if let Err(error) = ensure_metadata_path_allowed(&file_path, &roots, "repair cover art") {
-            return Ok(CoverArtResolution {
-                status: "sourceUnavailable".to_string(),
-                hash: preferred_hash,
-                size,
-                cache_available: false,
-                regenerated: false,
-                failure_reason: Some(if error.contains("no library roots") {
-                    "missingLibraryGrant".to_string()
-                } else {
-                    "sourceAccessDenied".to_string()
-                }),
-            });
-        }
+        let resolved = match ensure_metadata_path_allowed(&file_path, &roots, "repair cover art") {
+            Ok(resolved) => resolved,
+            Err(error) => {
+                return Ok(CoverArtResolution {
+                    status: "sourceUnavailable".to_string(),
+                    hash: preferred_hash,
+                    size,
+                    cache_available: false,
+                    regenerated: false,
+                    failure_reason: Some(if error.contains("no library roots") {
+                        "missingLibraryGrant".to_string()
+                    } else {
+                        "sourceAccessDenied".to_string()
+                    }),
+                })
+            }
+        };
 
-        let tagged_file = Probe::open(Path::new(&file_path))
-            .map_err(|error| format!("Failed to open cover art source: {}", error))?
-            .read()
-            .map_err(|error| format!("Failed to read cover art source: {}", error))?;
+        let tagged_file = read_resolved_audio_tags(&resolved)?;
         let Some(picture) = first_picture(&tagged_file) else {
             return Ok(CoverArtResolution {
                 status: "noArt".to_string(),
@@ -657,7 +706,10 @@ pub async fn get_batch_metadata(
         run_with_pool(metadata_pool(), || {
             file_paths
                 .par_iter()
-                .filter_map(|path| extract_metadata_fast(path))
+                .filter_map(|(path, resolved)| {
+                    crate::audio::check_playable_audio(resolved).ok()?;
+                    extract_metadata_fast(path, resolved)
+                })
                 .collect()
         })
     })
@@ -672,12 +724,8 @@ pub async fn get_cover_art_data(
 ) -> Result<Option<(String, String)>, String> {
     let roots = roots_state.inner().read().roots.clone();
     spawn_blocking(move || {
-        ensure_metadata_path_allowed(&file_path, &roots, "read cover art data")?;
-        let path = Path::new(&file_path);
-        let tagged_file = Probe::open(path)
-            .map_err(|e| format!("Failed to open file: {}", e))?
-            .read()
-            .map_err(|e| format!("Failed to read file: {}", e))?;
+        let resolved = ensure_metadata_path_allowed(&file_path, &roots, "read cover art data")?;
+        let tagged_file = read_resolved_audio_tags(&resolved)?;
 
         if let Some(picture) = first_picture(&tagged_file) {
             let mime = picture
@@ -706,7 +754,7 @@ pub async fn get_batch_metadata_with_art(
         run_with_pool(art_pool(), || {
             file_paths
                 .par_iter()
-                .filter_map(|path| extract_metadata_with_art(path))
+                .filter_map(|(path, resolved)| extract_metadata_with_art(path, resolved))
                 .collect()
         })
     })
@@ -726,14 +774,11 @@ pub async fn get_batch_cover_art(
         run_with_pool(art_pool(), || {
             file_paths
                 .par_iter()
-                .map(|path| {
+                .map(|(path, resolved)| {
                     let art = crate::parse_guard::guard(path, || {
-                        Probe::open(Path::new(path))
-                            .ok()
-                            .and_then(|p| p.read().ok())
-                            .and_then(|file| {
-                                first_picture(&file).map(|pic| STANDARD.encode(pic.data()))
-                            })
+                        read_resolved_audio_tags(resolved).ok().and_then(|file| {
+                            first_picture(&file).map(|pic| STANDARD.encode(pic.data()))
+                        })
                     })
                     .ok()
                     .flatten();
@@ -753,12 +798,8 @@ pub async fn get_cover_art_palette(
 ) -> Result<Option<CoverArtPalette>, String> {
     let roots = roots_state.inner().read().roots.clone();
     spawn_blocking(move || {
-        ensure_metadata_path_allowed(&file_path, &roots, "read cover art palette")?;
-        let path = Path::new(&file_path);
-        let tagged_file = Probe::open(path)
-            .map_err(|e| format!("Failed to open file: {}", e))?
-            .read()
-            .map_err(|e| format!("Failed to read file: {}", e))?;
+        let resolved = ensure_metadata_path_allowed(&file_path, &roots, "read cover art palette")?;
+        let tagged_file = read_resolved_audio_tags(&resolved)?;
 
         if let Some(picture) = first_picture(&tagged_file) {
             return Ok(extract_palette_from_bytes(picture.data()));
@@ -788,7 +829,7 @@ pub async fn generate_cover_art_hashes(
         run_with_pool(art_pool(), || {
             file_paths
                 .par_iter()
-                .map(|path| {
+                .map(|(path, resolved)| {
                     let normalized_path = normalize_path(path);
 
                     if let Some(existing) = db.get_cover_art_hash(&normalized_path).unwrap_or(None)
@@ -800,9 +841,8 @@ pub async fn generate_cover_art_hashes(
                     }
 
                     let picture = crate::parse_guard::guard(path, || {
-                        Probe::open(Path::new(path))
+                        read_resolved_audio_tags(resolved)
                             .ok()
-                            .and_then(|p| p.read().ok())
                             .and_then(|file| first_picture(&file).cloned())
                     })
                     .ok()
@@ -843,6 +883,16 @@ mod tests {
     use super::*;
     use std::fs;
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn reads_opus_metadata_from_an_ogg_path() {
+        let path =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/stereo-100ms-opus.ogg");
+        let metadata =
+            extract_metadata_fast(path.to_str().unwrap(), &path).expect("read Opus tags");
+        assert!((metadata.duration_secs - 0.1).abs() < 1e-9);
+        assert_eq!(metadata.sample_rate, Some(48_000));
+    }
 
     fn temp_dir(name: &str) -> PathBuf {
         let nonce = SystemTime::now()
@@ -911,9 +961,72 @@ mod tests {
             "read track metadata",
         );
 
-        assert_eq!(filtered, vec![allowed_file.to_string_lossy().to_string()]);
+        assert_eq!(
+            filtered,
+            vec![(
+                allowed_file.to_string_lossy().into_owned(),
+                fs::canonicalize(&allowed_file).unwrap(),
+            )]
+        );
 
         let _ = fs::remove_dir_all(allowed_root);
         let _ = fs::remove_dir_all(outside_root);
+    }
+
+    fn write_test_wav(path: &Path) {
+        // One second of 16-bit mono PCM at 8 kHz.
+        let sample_bytes = 16_000_u32;
+        let mut wave = Vec::from(&b"RIFF"[..]);
+        wave.extend((36 + sample_bytes).to_le_bytes());
+        wave.extend_from_slice(b"WAVEfmt ");
+        wave.extend(16_u32.to_le_bytes());
+        wave.extend([1, 0, 1, 0]);
+        wave.extend(8_000_u32.to_le_bytes());
+        wave.extend(sample_bytes.to_le_bytes());
+        wave.extend([2, 0, 16, 0]);
+        wave.extend_from_slice(b"data");
+        wave.extend(sample_bytes.to_le_bytes());
+        wave.resize(wave.len() + sample_bytes as usize, 0);
+        fs::write(path, wave).expect("write WAV");
+    }
+
+    #[test]
+    fn metadata_reads_the_resolved_file_and_keeps_its_display_identity() {
+        let dir = temp_dir("display-identity");
+        let approved = dir.join("recording.wav");
+        write_test_wav(&approved);
+        let resolved = fs::canonicalize(&approved).unwrap();
+        let display_path = dir.join("My recording.wav");
+        let display_path = display_path.to_str().unwrap();
+
+        let metadata = extract_metadata_fast(display_path, &resolved).unwrap();
+        assert_eq!(metadata.file_path, display_path);
+        assert_eq!(metadata.title, "My recording");
+        assert_eq!(metadata.duration_secs, 1.0);
+        assert_eq!(
+            metadata.file_size,
+            Some(fs::metadata(&approved).unwrap().len())
+        );
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn tagged_audio_metadata_keeps_multiple_genres() {
+        let dir = temp_dir("genres");
+        let path = dir.join("genres.wav");
+        write_test_wav(&path);
+
+        let mut tag = lofty::id3::v2::Id3v2Tag::new();
+        tag.set_genre(" Rock \0Jazz; R&B/Soul; rock; ".to_string());
+        tag.save_to_path(&path, lofty::config::WriteOptions::default())
+            .expect("write genres to file");
+
+        let display_path = path.to_str().expect("display path");
+        let track = extract_metadata_fast(display_path, &path).expect("read track metadata");
+        let with_art = extract_metadata_with_art(display_path, &path).expect("read with artwork");
+        let expected = serde_json::json!(["Rock", "Jazz", "R&B/Soul"]);
+        assert_eq!(serde_json::to_value(track).unwrap()["genres"], expected);
+        assert_eq!(serde_json::to_value(with_art).unwrap()["genres"], expected);
+        fs::remove_dir_all(dir).unwrap();
     }
 }

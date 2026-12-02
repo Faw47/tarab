@@ -2,7 +2,9 @@ import { QueryClient } from '@tanstack/react-query';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { setLibraryQueryClient } from '../../features/library/queryClientBridge';
 import { libraryKeys } from '../../features/library/queryKeys';
+import { playlistKeys } from '../../features/playlists/queryKeys';
 import type { Track, TrackMetadata } from '../../types';
+import { dbUpsertTracks } from '../tauri-commands';
 import { refreshTracksByFilePaths } from '../track-refresh';
 
 const { getBatchMetadataMock } = vi.hoisted(() => ({ getBatchMetadataMock: vi.fn() }));
@@ -42,17 +44,19 @@ describe('refreshTracksByFilePaths', () => {
     setLibraryQueryClient(client);
   });
 
-  it('updates every sorted library list after a tag edit', async () => {
+  it('updates sorted library lists and invalidates smart playlists after a tag edit', async () => {
     const edited = track('/music/a.flac', 'Old title');
     const other = track('/music/b.flac', 'Other');
     client.setQueryData(libraryKeys.tracks('dateAdded'), [edited, other]);
     client.setQueryData(libraryKeys.tracks('title'), [other, edited]);
+    client.setQueryData(playlistKeys.detail('jazz'), { trackIds: [] });
     getBatchMetadataMock.mockResolvedValue([
       {
         file_path: edited.filePath,
         title: 'New title',
         artist: 'Artist',
         album: 'Album',
+        genres: ['Jazz', 'R&B/Soul'],
         album_artist: null,
         year: null,
         track_number: null,
@@ -69,12 +73,16 @@ describe('refreshTracksByFilePaths', () => {
     await refreshTracksByFilePaths([edited.filePath]);
 
     for (const sortBy of ['dateAdded', 'title'] as const) {
-      const titles = client
-        .getQueryData<Track[]>(libraryKeys.tracks(sortBy))
-        ?.map((item) => item.title);
-      expect(titles).toContain('New title');
-      expect(titles).not.toContain('Old title');
+      const tracks = client.getQueryData<Track[]>(libraryKeys.tracks(sortBy));
+      expect(tracks?.find((track) => track.id === edited.id)).toMatchObject({
+        title: 'New title',
+        genres: ['Jazz', 'R&B/Soul'],
+      });
     }
+    expect(dbUpsertTracks).toHaveBeenCalledWith([
+      expect.objectContaining({ filePath: edited.filePath, genres: ['Jazz', 'R&B/Soul'] }),
+    ]);
+    expect(client.getQueryState(playlistKeys.detail('jazz'))?.isInvalidated).toBe(true);
     expect(client.getQueryData(libraryKeys.tracks())).toBeUndefined();
   });
 });

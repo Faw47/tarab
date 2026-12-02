@@ -7,6 +7,7 @@ export const SmartRuleKindSchema = z.enum([
   'TopRated',
   'ByArtist',
   'ByAlbum',
+  'ByGenre',
   'ByYear',
   'LongerThan',
   'ShorterThan',
@@ -54,6 +55,16 @@ export const PlaylistEditorFormSchema = z
     {
       message: 'Required rule value is missing',
       path: ['ruleValues'],
+    },
+  )
+  .refine(
+    (data) =>
+      data.playlistType !== 'Smart' ||
+      data.ruleKind !== 'ByGenre' ||
+      Boolean(data.ruleValues.genre?.trim()),
+    {
+      message: 'Genre is required',
+      path: ['ruleValues', 'genre'],
     },
   );
 

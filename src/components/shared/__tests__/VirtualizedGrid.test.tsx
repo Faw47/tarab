@@ -23,12 +23,13 @@ describe('VirtualizedGrid', () => {
     render(
       <VirtualizedGrid
         items={['One', 'Two', 'Three']}
+        ariaLabel="Library artists"
         minColumnWidth={100}
         renderItem={(item) => <button type="button">{item}</button>}
       />,
     );
 
-    expect(screen.getByRole('grid', { name: 'Library items' })).toBeInTheDocument();
+    expect(screen.getByRole('grid', { name: 'Library artists' })).toBeInTheDocument();
     expect(screen.getAllByRole('row')).toHaveLength(3);
     expect(screen.getAllByRole('gridcell')).toHaveLength(3);
 
@@ -47,6 +48,7 @@ describe('VirtualizedGrid', () => {
     render(
       <VirtualizedGrid
         items={['One', 'Two']}
+        ariaLabel="Library albums"
         minColumnWidth={100}
         renderItem={(item) => <span>{item}</span>}
       />,

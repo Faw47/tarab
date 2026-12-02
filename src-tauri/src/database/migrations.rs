@@ -46,8 +46,16 @@ impl Database {
             self.apply_migration_tx(&mut conn, 7, |tx| self.migrate_v7(tx))?;
         }
 
+        if current_version < 8 {
+            self.apply_migration_tx(&mut conn, 8, |tx| self.migrate_v8(tx))?;
+        }
+
+        if current_version < 9 {
+            self.apply_migration_tx(&mut conn, 9, |tx| self.migrate_v9(tx))?;
+        }
+
         if current_version < CURRENT_SCHEMA_VERSION {
-            self.apply_migration_tx(&mut conn, CURRENT_SCHEMA_VERSION, |tx| self.migrate_v8(tx))?;
+            self.apply_migration_tx(&mut conn, CURRENT_SCHEMA_VERSION, |tx| self.migrate_v10(tx))?;
         }
 
         // Guard against schema drift: ensure lyrics index schema exists even if
@@ -556,6 +564,42 @@ impl Database {
                     [],
                 )?;
             }
+        }
+        Ok(())
+    }
+
+    fn migrate_v9(&self, conn: &Connection) -> SqliteResult<()> {
+        conn.execute_batch(
+            r#"
+            ALTER TABLE tracks ADD COLUMN genres TEXT NOT NULL DEFAULT '[]';
+
+            UPDATE playlists SET sync_error = NULL
+            WHERE playlist_type = 'smart' COLLATE NOCASE
+              AND sync_error = 'ByGenre rules are not supported by the current track schema.';
+            "#,
+        )
+    }
+
+    fn migrate_v10(&self, conn: &Connection) -> SqliteResult<()> {
+        conn.execute_batch(
+            "CREATE TABLE track_playback_links (
+                track_id TEXT PRIMARY KEY NOT NULL REFERENCES tracks(id) ON UPDATE CASCADE ON DELETE CASCADE,
+                public_id TEXT UNIQUE,
+                legacy_id TEXT UNIQUE
+            );",
+        )?;
+
+        // Preserve existing bookmarks while new links use installation-specific random IDs.
+        let mut tracks = conn.prepare("SELECT id, file_path FROM tracks ORDER BY rowid")?;
+        let mut tracks = tracks.query([])?;
+        let mut insert = conn.prepare(
+            "INSERT INTO track_playback_links (track_id, legacy_id) VALUES (?1, ?2)
+             ON CONFLICT(legacy_id) DO NOTHING",
+        )?;
+        while let Some(track) = tracks.next()? {
+            let id: String = track.get(0)?;
+            let path: String = track.get(1)?;
+            insert.execute(params![id, Self::legacy_track_public_id(&path)])?;
         }
         Ok(())
     }

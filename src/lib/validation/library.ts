@@ -6,6 +6,7 @@ export const DbTrackSchema = z.object({
   artist: z.string(),
   albumArtist: z.string().nullable().optional(),
   album: z.string(),
+  genres: z.array(z.string()).optional(),
   year: z.number().nullable(),
   trackNumber: z.number().int().nonnegative().nullable().optional(),
   discNumber: z.number().int().nonnegative().nullable().optional(),

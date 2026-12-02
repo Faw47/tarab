@@ -1,5 +1,10 @@
 import { match } from 'ts-pattern';
 import {
+  type PreloadedGaplessEntry,
+  resolveGaplessHandoffIndex,
+} from '../features/app/gapless-handoff';
+import {
+  getActivePlaybackGeneration,
   getPlaybackInterventionEpoch,
   notePlaybackIntervention,
   setActivePlaybackGeneration,
@@ -24,36 +29,66 @@ interface StartPlaybackOptions {
   shuffleEnabled?: boolean;
 }
 
-/** Settle IPC without throwing before its caller can check for a newer intervention. */
-async function settlePlaybackCommand<T>(command: Promise<T>): Promise<PromiseSettledResult<T>> {
-  try {
-    return { status: 'fulfilled', value: await command };
-  } catch (reason) {
-    return { status: 'rejected', reason };
-  }
-}
+let transportQueue = Promise.resolve();
+let sourceRequest = 0;
 
-/** Check at the UI commit boundary, for both successful and failed native commands. */
-function currentPlaybackResult<T>(result: PromiseSettledResult<T>, intervention: number): T | null {
-  if (getPlaybackInterventionEpoch() !== intervention) return null;
-  if (result.status === 'rejected') throw result.reason;
-  return result.value;
-}
-
-export const startPlayback = async (
-  track: Track,
-  options?: StartPlaybackOptions,
-): Promise<void> => {
-  const startPos = options?.startPos;
-  notePlaybackIntervention();
-  const intervention = getPlaybackInterventionEpoch();
-  const generation = currentPlaybackResult(
-    await settlePlaybackCommand(playTrack(track.filePath, startPos)),
-    intervention,
+function enqueueTransport<T>(operation: () => Promise<T>): Promise<T> {
+  const result = transportQueue.then(operation);
+  transportQueue = result.then(
+    () => undefined,
+    () => undefined,
   );
-  // A newer source change may finish first. Never restore an obsolete track into the UI.
-  if (generation === null) return;
-  setActivePlaybackGeneration(generation);
+  return result;
+}
+
+function enqueueCurrentRequest<T>(
+  operation: () => Promise<T>,
+  keepAcceptedResult = false,
+): Promise<T | null> {
+  const request = sourceRequest;
+  return enqueueTransport(async () => {
+    if (request !== sourceRequest) return null;
+    try {
+      const result = await operation();
+      return keepAcceptedResult || request === sourceRequest ? result : null;
+    } catch (error) {
+      if (request === sourceRequest) throw error;
+      return null;
+    }
+  });
+}
+
+function beginSourceRequest(): void {
+  sourceRequest += 1;
+  notePlaybackIntervention();
+}
+
+function enqueueForActiveSource<T>(
+  operation: () => Promise<T>,
+  keepAcceptedResult = false,
+): Promise<T | null> {
+  const epoch = getPlaybackInterventionEpoch();
+  const generation = getActivePlaybackGeneration();
+  const { queueVersion } = usePlayerStore.getState();
+  return enqueueCurrentRequest(async () => {
+    const player = usePlayerStore.getState();
+    if (
+      epoch !== getPlaybackInterventionEpoch() ||
+      generation !== getActivePlaybackGeneration() ||
+      queueVersion !== player.queueVersion ||
+      player.stopAfterCurrent
+    ) {
+      return null;
+    }
+    return operation();
+  }, keepAcceptedResult);
+}
+
+export const waitForPlaybackTransport = (): Promise<void> => transportQueue;
+
+async function startTrack(track: Track, options?: StartPlaybackOptions): Promise<void> {
+  const startPos = options?.startPos;
+  setActivePlaybackGeneration(await playTrack(track.filePath, startPos));
 
   const state = usePlayerStore.getState();
   if (options?.queue) {
@@ -70,91 +105,139 @@ export const startPlayback = async (
   if (typeof options?.shuffleEnabled === 'boolean') {
     state.setShuffleEnabled(options.shuffleEnabled);
   }
+}
+
+export const startPlayback = async (
+  track: Track,
+  options?: StartPlaybackOptions,
+): Promise<void> => {
+  beginSourceRequest();
+  await enqueueCurrentRequest(() => startTrack(track, options));
 };
 
-export const pauseCurrentPlayback = async (): Promise<void> => {
-  const intervention = getPlaybackInterventionEpoch();
-  if (currentPlaybackResult(await settlePlaybackCommand(pausePlayback()), intervention) === null)
-    return;
+async function pauseActiveTrack(): Promise<void> {
+  await pausePlayback();
   usePlayerStore.getState().setIsPlaying(false);
-};
+}
 
-export const resumeCurrentPlayback = async (): Promise<void> => {
+async function resumeActiveTrack(): Promise<void> {
   const state = usePlayerStore.getState();
   const currentTrack = state.currentTrack;
   if (!currentTrack) return;
 
   if (!state.hasActivePlayback) {
     const resumePos = state.getResumePositionForTrack(currentTrack.id);
-    await startPlayback(currentTrack, { startPos: resumePos ?? undefined });
+    notePlaybackIntervention();
+    await startTrack(currentTrack, { startPos: resumePos ?? undefined });
     return;
   }
 
-  const intervention = getPlaybackInterventionEpoch();
-  if (currentPlaybackResult(await settlePlaybackCommand(resumePlayback()), intervention) === null)
-    return;
+  await resumePlayback();
   usePlayerStore.getState().setIsPlaying(true);
+}
+
+export const pauseCurrentPlayback = async (): Promise<void> => {
+  await enqueueCurrentRequest(pauseActiveTrack);
 };
 
-export const toggleCurrentPlayback = async (): Promise<void> => {
-  const state = usePlayerStore.getState();
-  if (!state.currentTrack) return;
-
-  if (state.isPlaying) {
-    await pauseCurrentPlayback();
-    return;
-  }
-
-  await resumeCurrentPlayback();
+export const resumeCurrentPlayback = async (): Promise<void> => {
+  await enqueueCurrentRequest(resumeActiveTrack);
 };
 
-export const seekToPosition = async (positionSecs: number): Promise<void> => {
+export const toggleCurrentPlayback = async (expectedFilePath?: string): Promise<void> => {
+  await enqueueCurrentRequest(async () => {
+    const { currentTrack, isPlaying } = usePlayerStore.getState();
+    if (!currentTrack || (expectedFilePath && currentTrack.filePath !== expectedFilePath)) return;
+    await (isPlaying ? pauseActiveTrack() : resumeActiveTrack());
+  });
+};
+
+async function seekActiveTrack(positionSecs: number, expectedFilePath?: string): Promise<void> {
   const clamped = Math.max(0, positionSecs);
-  const intervention = getPlaybackInterventionEpoch();
-  if (
-    currentPlaybackResult(await settlePlaybackCommand(seekPlayback(clamped)), intervention) === null
-  )
-    return;
-  usePlayerStore.getState().setCurrentTime(clamped);
+  if (expectedFilePath) {
+    // The native source can change during a gapless handoff before the renderer sees it.
+    await seekPlayback(clamped, expectedFilePath);
+  } else {
+    await seekPlayback(clamped);
+    usePlayerStore.getState().setCurrentTime(clamped);
+  }
+}
+
+export const seekToPosition = async (
+  positionSecs: number,
+  expectedFilePath?: string,
+): Promise<void> => {
+  await enqueueCurrentRequest(async () => {
+    if (expectedFilePath && usePlayerStore.getState().currentTrack?.filePath !== expectedFilePath) {
+      return;
+    }
+    await seekActiveTrack(positionSecs, expectedFilePath);
+  });
 };
 
 export const stopCurrentPlayback = async (): Promise<void> => {
-  notePlaybackIntervention();
-  const intervention = getPlaybackInterventionEpoch();
-  if (currentPlaybackResult(await settlePlaybackCommand(stopPlayback()), intervention) === null)
-    return;
-  const state = usePlayerStore.getState();
-  state.setIsPlaying(false);
-  state.setHasActivePlayback(false);
+  beginSourceRequest();
+  await enqueueCurrentRequest(async () => {
+    setActivePlaybackGeneration(await stopPlayback());
+    const state = usePlayerStore.getState();
+    state.setIsPlaying(false);
+    state.setHasActivePlayback(false);
+  });
 };
 
 export const crossfadeToSource = (
-  filePath: string,
+  selection: PreloadedGaplessEntry,
   durationSecs: number,
   startPos?: number,
-): Promise<number> => crossfadeToTrack(filePath, durationSecs, startPos);
+): Promise<number | null> =>
+  enqueueForActiveSource(async () => {
+    const generation = await crossfadeToTrack(
+      selection.track.filePath,
+      durationSecs,
+      getActivePlaybackGeneration(),
+      startPos,
+    );
+    if (generation === null || generation <= getActivePlaybackGeneration()) return null;
+    setActivePlaybackGeneration(generation);
+    activateQueuedSource(selection, false);
+    if (startPos !== undefined) usePlayerStore.getState().setCurrentTime(Math.max(0, startPos));
+    return generation;
+  }, true);
 
 export const preloadGaplessSource = (filePath: string | null): Promise<number | null> =>
-  preloadNextTrack(filePath);
+  enqueueForActiveSource(() => preloadNextTrack(filePath), true);
 
 // Seek and device switches apply to whichever source is current, including one a crossfade
 // just started, so they do not invalidate a pending crossfade.
 export const switchAudioOutputDevice = (deviceId: string): Promise<void> =>
-  setAudioOutputDevice(deviceId);
+  enqueueTransport(() => setAudioOutputDevice(deviceId));
 
-export const startEditorPreview = async (filePath: string): Promise<void> => {
-  notePlaybackIntervention();
-  const intervention = getPlaybackInterventionEpoch();
-  const generation = currentPlaybackResult(
-    await settlePlaybackCommand(playTrack(filePath)),
-    intervention,
-  );
-  if (generation === null) return;
-  setActivePlaybackGeneration(generation);
+export const startEditorPreview = (track: Track): Promise<void> => startPlayback(track);
+
+type AdjacentOptions = { automatic?: boolean; entry?: PreloadedGaplessEntry };
+
+function activateQueuedSource(selection: PreloadedGaplessEntry, backward: boolean): Track {
+  // The queue may have been edited while native playback was being requested.
   const state = usePlayerStore.getState();
-  state.setCurrentTime(0);
+  const index = resolveGaplessHandoffIndex(state.queue, selection, selection.track.filePath);
+  const active = state.activateTrackAtIndex(index, { backward }) ?? selection.track;
+  if (index < 0) {
+    state.setCurrentTrack(active);
+    state.setCurrentTime(0);
+  }
+  state.setDuration(active.duration);
   state.setIsPlaying(true);
   state.setHasActivePlayback(true);
+  return active;
+}
+
+const activateAdjacentTrack = async (
+  selection: PreloadedGaplessEntry,
+  backward: boolean,
+): Promise<Track> => {
+  notePlaybackIntervention();
+  setActivePlaybackGeneration(await playTrack(selection.track.filePath));
+  return activateQueuedSource(selection, backward);
 };
 
 /**
@@ -164,7 +247,7 @@ export const startEditorPreview = async (filePath: string): Promise<void> => {
  */
 const playAdjacentTrackOnce = async (
   direction: 'next' | 'previous',
-  options?: { automatic?: boolean; entry?: { track: Track; index: number } },
+  options?: AdjacentOptions,
 ): Promise<Track | null> => {
   const state = usePlayerStore.getState();
 
@@ -174,77 +257,30 @@ const playAdjacentTrackOnce = async (
 
     if (previous.restartCurrent) {
       if (state.hasActivePlayback) {
-        await seekToPosition(0);
-        return previous.track;
+        await seekActiveTrack(0);
+        return state.currentTrack ?? previous.track;
       }
-      await startPlayback(previous.track, { queueIndex: previous.index, startPos: 0 });
-      return previous.track;
+      const track = state.currentTrack ?? previous.track;
+      notePlaybackIntervention();
+      await startTrack(track, { startPos: 0 });
+      return track;
     }
 
-    notePlaybackIntervention();
-    const intervention = getPlaybackInterventionEpoch();
-    const generation = currentPlaybackResult(
-      await settlePlaybackCommand(playTrack(previous.track.filePath)),
-      intervention,
-    );
-    if (generation === null) return null;
-    setActivePlaybackGeneration(generation);
-    const freshState = usePlayerStore.getState();
-    freshState.activateTrackAtIndex(previous.index, { backward: true });
-    freshState.setDuration(previous.track.duration);
-    freshState.setIsPlaying(true);
-    freshState.setHasActivePlayback(true);
-    return previous.track;
+    return activateAdjacentTrack(previous, true);
   }
 
   const next = options?.entry ?? state.previewNext({ ignoreRepeatOne: !options?.automatic });
   if (!next) return null;
 
-  notePlaybackIntervention();
-  const intervention = getPlaybackInterventionEpoch();
-  const generation = currentPlaybackResult(
-    await settlePlaybackCommand(playTrack(next.track.filePath)),
-    intervention,
-  );
-  if (generation === null) return null;
-  setActivePlaybackGeneration(generation);
-  const freshState = usePlayerStore.getState();
-  freshState.activateTrackAtIndex(next.index);
-  freshState.setDuration(next.track.duration);
-  freshState.setIsPlaying(true);
-  freshState.setHasActivePlayback(true);
-  return next.track;
+  return activateAdjacentTrack(next, false);
 };
-
-// Read the next queue entry only after the previous adjacent transition has committed.
-// Two quick Next/Previous requests must not preview and play the same entry.
-let adjacentTransition: Promise<void> = Promise.resolve();
-let adjacentBatch: { epoch: number } | null = null;
 
 export const playAdjacentTrack = (
   direction: 'next' | 'previous',
-  options?: { automatic?: boolean; entry?: { track: Track; index: number } },
+  options?: AdjacentOptions,
 ): Promise<Track | null> => {
-  const epoch = getPlaybackInterventionEpoch();
-  if (!adjacentBatch || adjacentBatch.epoch !== epoch) {
-    adjacentBatch = { epoch };
-  }
-  const batch = adjacentBatch;
-  const result = adjacentTransition.then(() => {
-    // A later Play, Stop or preview cancels the older queued transport intents too.
-    if (getPlaybackInterventionEpoch() !== batch.epoch) return null;
-    const transition = playAdjacentTrackOnce(direction, options);
-    // The adjacent command marks its intervention synchronously, before awaiting native IPC.
-    // Carry only that change into this batch; unrelated interventions invalidate it.
-    batch.epoch = getPlaybackInterventionEpoch();
-    return transition;
-  });
-  // A failed load must not prevent later transport actions from running.
-  adjacentTransition = result.then(
-    () => undefined,
-    () => undefined,
-  );
-  return result;
+  const operation = () => playAdjacentTrackOnce(direction, options);
+  return options?.automatic ? enqueueForActiveSource(operation) : enqueueCurrentRequest(operation);
 };
 
 export const cyclePlaybackLoopMode = (): void => {

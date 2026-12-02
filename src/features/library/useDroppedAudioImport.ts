@@ -13,6 +13,7 @@ import {
   scanLibraryParallel,
   syncLyricsIndex,
 } from '../../lib/tauri-commands';
+import { AUDIO_FILE_EXTENSIONS } from '../../platform/dialog';
 import { useLibraryStore } from '../../store/library-store';
 import type { Track } from '../../types';
 import { invalidateLibraryForMutation } from './mutations';
@@ -78,7 +79,7 @@ export function useDroppedAudioImport({
   const [showDropOverlay, setShowDropOverlay] = useState(false);
 
   useEffect(() => {
-    const audioExt = new Set(['mp3', 'flac', 'wav', 'ogg', 'm4a', 'aac', 'aiff', 'alac']);
+    const audioExt = new Set(AUDIO_FILE_EXTENSIONS);
     const normalizeDir = (p: string) => {
       const norm = p.replace(/\\/g, '/');
       const idx = norm.lastIndexOf('/');
@@ -189,6 +190,7 @@ export function useDroppedAudioImport({
                 artist: meta.artist || 'Unknown Artist',
                 albumArtist: meta.album_artist ?? null,
                 album: meta.album || 'Unknown Album',
+                genres: meta.genres,
                 year: meta.year,
                 trackNumber: meta.track_number,
                 discNumber: meta.disc_number,
@@ -225,6 +227,7 @@ export function useDroppedAudioImport({
                 artist: track.artist,
                 albumArtist: track.albumArtist ?? null,
                 album: track.album,
+                genres: track.genres,
                 year: track.year,
                 trackNumber: track.trackNumber ?? null,
                 discNumber: track.discNumber ?? null,

@@ -444,8 +444,11 @@ export const TagEditorModal = memo(
         const parsedDiscNumber = parseTagNumber(discNumber);
         if (typeof parsedDiscNumber === 'number') updates.discNumber = parsedDiscNumber;
         else if (parsedDiscNumber === null) clearIfSingle('discNumber');
-        if (genre.trim()) updates.genre = genre.trim();
-        else clearIfSingle('genre');
+        const nextGenre = genre.trim();
+        if (isBatchEdit || nextGenre !== (tagInfo?.genre?.trim() ?? '')) {
+          if (nextGenre) updates.genre = nextGenre;
+          else clearIfSingle('genre');
+        }
         if (composer.trim()) updates.composer = composer.trim();
         else clearIfSingle('composer');
         if (comment.trim()) updates.comment = comment.trim();
@@ -530,6 +533,7 @@ export const TagEditorModal = memo(
       trackNumber,
       discNumber,
       genre,
+      tagInfo,
       composer,
       comment,
       newCoverArt,
@@ -673,7 +677,7 @@ export const TagEditorModal = memo(
               event.preventDefault();
             }
           }}
-          className="inset-0 top-0 left-0 z-50 block h-screen max-h-none w-screen max-w-none translate-x-0 translate-y-0 gap-0 rounded-none border-0 bg-background p-0 text-text-primary shadow-none"
+          className="inset-0 top-0 left-0 z-50 block h-screen max-h-none w-screen max-w-none translate-x-0 translate-y-0 gap-0 rounded-none border-0 bg-background p-0 text-text-primary shadow-none sm:max-w-none"
         >
           <DialogTitle className="sr-only">Metadata editor</DialogTitle>
           <div className="h-full flex flex-col">
@@ -868,7 +872,7 @@ export const TagEditorModal = memo(
                     {activeTab === 'lyrics' && !isBatchEdit && (
                       <div className="panel rounded-2xl p-4 border border-white/10">
                         <LyricsEditor
-                          trackPath={trackPath}
+                          track={tracks[0]}
                           lyricsContent={lyricsContent}
                           onChange={setLyricsContent}
                           onSave={handleSaveLyrics}

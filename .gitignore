@@ -12,6 +12,7 @@ node_modules/
 .pnpm-store/
 
 # Build and cache outputs
+coverage/
 .vite/
 dist/
 dist-ssr/

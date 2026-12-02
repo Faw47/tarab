@@ -1,10 +1,12 @@
-import { useCallback, useEffect, useRef } from 'react';
+import { useEffect, useRef } from 'react';
 import { useTauriEvent } from '../../hooks/useTauriEvent';
 import {
   crossfadeToSource,
   playAdjacentTrack,
   preloadGaplessSource,
+  waitForPlaybackTransport,
 } from '../../lib/playback-actions';
+import { PlaybackStartError } from '../../lib/playback-start-error';
 import { logError, reportError } from '../../lib/report-error';
 import { dbUpdatePlayStats } from '../../lib/tauri-commands';
 import { usePlayerStore } from '../../store/player-store';
@@ -37,7 +39,6 @@ interface PlaybackTransitionEventPayload {
     | 'crossfadeStarted'
     | 'crossfadeCompleted'
     | 'ended'
-    | 'decodeFailed'
     | 'deviceSwitchFailed'
     | 'sourceRenamed';
   filePath: string | null;
@@ -129,11 +130,25 @@ async function advanceQueueAutomatically(
   }
 
   const epoch = getPlaybackInterventionEpoch();
+  const generation = getActivePlaybackGeneration();
+  const { queueVersion } = usePlayerStore.getState();
   try {
     const advanced = await playAdjacentTrack('next', { automatic: true, entry: next });
     if (advanced === null) {
       // A newer user action canceled the pending advance; do not register stale auto-play.
       autoAdvanceRef.current = null;
+      const state = usePlayerStore.getState();
+      if (
+        generation === getActivePlaybackGeneration() &&
+        epoch === getPlaybackInterventionEpoch()
+      ) {
+        if (state.stopAfterCurrent) {
+          state.setStopAfterCurrent(false);
+          stopQueuePlayback();
+        } else if (queueVersion !== state.queueVersion) {
+          await advanceQueueAutomatically(autoAdvanceRef, skipped);
+        }
+      }
       return;
     }
     autoAdvanceRef.current = { generation: getActivePlaybackGeneration(), skipped };
@@ -142,7 +157,8 @@ async function advanceQueueAutomatically(
     // playAdjacentTrack marks one intervention itself; any other means the user acted.
     const userActed = getPlaybackInterventionEpoch() !== epoch + 1;
     const state = usePlayerStore.getState();
-    if (!userActed && canAutoSkip(skipped, state.queue.length)) {
+    const fileFailed = error instanceof PlaybackStartError && error.stage !== 'stream';
+    if (!userActed && fileFailed && canAutoSkip(skipped, state.queue.length)) {
       reportError(`Skipped "${next.track.title}" because it could not be played`, {
         source: 'app',
         error,
@@ -162,27 +178,9 @@ async function advanceQueueAutomatically(
 
 export function usePlaybackLifecycle() {
   const isCrossfadingRef = useRef(false);
-  const pendingCrossfadeRef = useRef<{
-    epoch: number;
-    generation: number | null;
-    outgoingPath: string;
-    incomingPath: string;
-    incomingIndex: number;
-  } | null>(null);
   const halfPlayRecordedForTrackIdRef = useRef<string | null>(null);
   const preloadedGaplessRef = useRef<PreloadedGaplessEntry | null>(null);
   const autoAdvanceRef = useRef<AutoAdvance | null>(null);
-
-  // A crossfade the renderer requested is pending until the backend reports it started. User
-  // play, seek, stop and device commands cancel it in the backend without a transition event.
-  const takeLivePendingCrossfade = useCallback(() => {
-    const pending = pendingCrossfadeRef.current;
-    if (pending && pending.epoch !== getPlaybackInterventionEpoch()) {
-      pendingCrossfadeRef.current = null;
-      return null;
-    }
-    return pending;
-  }, []);
 
   useEffect(() => {
     return usePlayerStore.subscribe((state, prev) => {
@@ -230,8 +228,11 @@ export function usePlaybackLifecycle() {
   useTauriEvent<PlaybackNearEndEventPayload>(
     'playback-near-end',
     (event) => {
-      if (!isCurrentPlaybackGeneration(event.payload)) return;
       void (async () => {
+        if (event.payload.generation > getActivePlaybackGeneration()) {
+          await waitForPlaybackTransport();
+        }
+        if (!isCurrentPlaybackGeneration(event.payload)) return;
         const { crossfadeSeconds, gapless } = useSettingsStore.getState();
         const { stopAfterCurrent } = usePlayerStore.getState();
 
@@ -242,15 +243,21 @@ export function usePlaybackLifecycle() {
             if (next) {
               const entry: PreloadedGaplessEntry = { track: next.track, index: next.index };
               preloadedGaplessRef.current = entry;
-              void preloadGaplessSource(next.track.filePath).catch((error) => {
-                if (preloadedGaplessRef.current === entry) {
-                  preloadedGaplessRef.current = null;
-                }
-                logError('Failed to preload next track for gapless playback', {
-                  source: 'app',
-                  error,
+              void preloadGaplessSource(next.track.filePath)
+                .then((generation) => {
+                  if (generation === null && preloadedGaplessRef.current === entry) {
+                    preloadedGaplessRef.current = null;
+                  }
+                })
+                .catch((error) => {
+                  if (preloadedGaplessRef.current === entry) {
+                    preloadedGaplessRef.current = null;
+                  }
+                  logError('Failed to preload next track for gapless playback', {
+                    source: 'app',
+                    error,
+                  });
                 });
-              });
             }
           }
           return;
@@ -260,25 +267,12 @@ export function usePlaybackLifecycle() {
 
         const playerState = usePlayerStore.getState();
         const next = playerState.previewNext();
-        const outgoingTrack = playerState.currentTrack;
-        if (!next || !outgoingTrack) return;
+        if (!next || !playerState.currentTrack) return;
 
         isCrossfadingRef.current = true;
-        pendingCrossfadeRef.current = {
-          epoch: getPlaybackInterventionEpoch(),
-          generation: null,
-          outgoingPath: outgoingTrack.filePath,
-          incomingPath: next.track.filePath,
-          incomingIndex: next.index,
-        };
-
         try {
-          const generation = await crossfadeToSource(next.track.filePath, crossfadeSeconds);
-          if (pendingCrossfadeRef.current) {
-            pendingCrossfadeRef.current.generation = generation;
-          }
+          await crossfadeToSource(next, crossfadeSeconds);
         } catch (err) {
-          pendingCrossfadeRef.current = null;
           reportError('Crossfade transition failed', { source: 'app', error: err });
         } finally {
           isCrossfadingRef.current = false;
@@ -293,39 +287,6 @@ export function usePlaybackLifecycle() {
     'playback-transition',
     (event) => {
       const payload = event.payload;
-      const pending = takeLivePendingCrossfade();
-
-      if (
-        pending &&
-        (payload.generation === pending.generation ||
-          (pending.generation === null && payload.filePath === pending.incomingPath)) &&
-        (payload.state === 'crossfadeStarted' || payload.state === 'playing')
-      ) {
-        // The backend owns the crossfade from here; later events carry its generation.
-        pendingCrossfadeRef.current = null;
-        const player = usePlayerStore.getState();
-        const incoming = player.queue[pending.incomingIndex];
-        if (!incoming) return;
-        setActivePlaybackGeneration(payload.generation);
-        player.activateTrackAtIndex(pending.incomingIndex);
-        player.setDuration(incoming.duration);
-        player.setCurrentTime(0);
-        player.setIsPlaying(true);
-        player.setHasActivePlayback(true);
-        return;
-      }
-
-      if (
-        pending &&
-        (payload.generation === pending.generation ||
-          (pending.generation === null && payload.filePath === pending.incomingPath))
-      ) {
-        if (payload.state === 'crossfadeCompleted' || payload.state === 'decodeFailed') {
-          pendingCrossfadeRef.current = null;
-        }
-        return;
-      }
-
       if (!isCurrentPlaybackGeneration(payload)) return;
       if (payload.state === 'paused') {
         usePlayerStore.getState().setIsPlaying(false);
@@ -348,9 +309,11 @@ export function usePlaybackLifecycle() {
           nextGeneration,
           nextPath,
         } = parsePlaybackEndedPayload(event.payload);
-        const pending = takeLivePendingCrossfade();
-        if (endedPath && pending && endedPath === pending.outgoingPath) {
-          return;
+        if (
+          isCrossfadingRef.current ||
+          (generation !== null && generation > getActivePlaybackGeneration())
+        ) {
+          await waitForPlaybackTransport();
         }
         if (generation !== null && generation !== getActivePlaybackGeneration()) return;
 
@@ -381,7 +344,6 @@ export function usePlaybackLifecycle() {
             playerState.setDuration(incoming.duration);
           }
           playerState.setCurrentTime(0);
-          playerState.setIsPlaying(true);
           playerState.setHasActivePlayback(true);
           return;
         }
@@ -399,9 +361,16 @@ export function usePlaybackLifecycle() {
         }
 
         if (playerState.previewNext()) {
+          const epoch = getPlaybackInterventionEpoch();
+          const activeGeneration = getActivePlaybackGeneration();
           if (!useSettingsStore.getState().gapless) {
             await new Promise((res) => setTimeout(res, 200));
           }
+          if (
+            epoch !== getPlaybackInterventionEpoch() ||
+            activeGeneration !== getActivePlaybackGeneration()
+          )
+            return;
           await advanceQueueAutomatically(autoAdvanceRef, 0);
         } else {
           autoAdvanceRef.current = null;
@@ -418,20 +387,14 @@ export function usePlaybackLifecycle() {
     (event) => {
       void (async () => {
         const payload = event.payload;
-        const pendingCrossfade = takeLivePendingCrossfade();
-        const isPendingCrossfadeError =
-          pendingCrossfade?.generation === payload.generation ||
-          (pendingCrossfade?.generation === null &&
-            pendingCrossfade.incomingPath === payload.filePath);
+        if (payload.generation > getActivePlaybackGeneration()) {
+          await waitForPlaybackTransport();
+        }
         if (
           Number.isSafeInteger(payload.generation) &&
-          payload.generation !== getActivePlaybackGeneration() &&
-          !isPendingCrossfadeError
+          payload.generation !== getActivePlaybackGeneration()
         ) {
           return;
-        }
-        if (isPendingCrossfadeError) {
-          pendingCrossfadeRef.current = null;
         }
         const activeTrack = usePlayerStore.getState().currentTrack;
         if (payload.filePath && activeTrack && payload.filePath !== activeTrack.filePath) {

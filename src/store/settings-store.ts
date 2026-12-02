@@ -1,7 +1,7 @@
 import { create } from 'zustand';
 import { createJSONStorage, devtools, persist } from 'zustand/middleware';
 import { isSameOrSubPath, normalizePath } from '../lib/path-utils';
-import { SettingsSchema } from '../lib/validation/settings';
+import { readValidSettings, type ValidatedSettings } from '../lib/validation/settings';
 import { createTauriZustandStorage } from '../platform/tauri-zustand-storage';
 
 export type NavMode = 'iconRail' | 'topNav';
@@ -305,10 +305,36 @@ export const useSettingsStore = create<SettingsState>()(
       }),
       {
         name: 'tarab-settings',
-        storage: createJSONStorage(() => createTauriZustandStorage('settings.json')),
+        storage: createJSONStorage<ValidatedSettings>(
+          () => createTauriZustandStorage('settings.json'),
+          {
+            reviver: (key, value: unknown) => {
+              if (key !== '' || !value || typeof value !== 'object' || !('state' in value)) {
+                return value;
+              }
+              const version = 'version' in value ? value.version : undefined;
+              // Zustand only migrates numeric versions. Treat unversioned data as legacy.
+              return {
+                ...value,
+                version: typeof version === 'number' && Number.isSafeInteger(version) ? version : 0,
+              };
+            },
+          },
+        ),
         version: 7,
+        merge: (persisted, current) => {
+          const { libraryFolders, shortcuts, ...settings } = readValidSettings(persisted);
+          return {
+            ...current,
+            ...settings,
+            libraryFolders: libraryFolders
+              ? mergeLibraryFolders([], libraryFolders)
+              : current.libraryFolders,
+            shortcuts: shortcuts ? normalizeShortcuts(shortcuts) : current.shortcuts,
+          };
+        },
         migrate: (persisted, version) => {
-          let incoming = (persisted as Partial<SettingsState>) ?? {};
+          let incoming = readValidSettings(persisted);
           if ((version ?? 0) < 2) {
             incoming = {
               ...incoming,
@@ -316,7 +342,7 @@ export const useSettingsStore = create<SettingsState>()(
               desktopMediaKeysEnabled: incoming.desktopMediaKeysEnabled ?? true,
               desktopMiniWindowEnabled: incoming.desktopMiniWindowEnabled ?? false,
               hideToStatusIconOnClose: incoming.hideToStatusIconOnClose ?? true,
-            } as Partial<SettingsState>;
+            };
           }
           if ((version ?? 0) < 3) {
             incoming = {
@@ -324,7 +350,7 @@ export const useSettingsStore = create<SettingsState>()(
               smartShuffleEnabled: incoming.smartShuffleEnabled ?? true,
               theme: incoming.theme ?? 'liquid-glass',
               navMode: incoming.navMode ?? 'iconRail',
-            } as Partial<SettingsState>;
+            };
           }
           if ((version ?? 0) < 4) {
             incoming = {
@@ -332,31 +358,21 @@ export const useSettingsStore = create<SettingsState>()(
               globalShortcutsEnabled: incoming.globalShortcutsEnabled ?? false,
               autostartEnabled: incoming.autostartEnabled ?? false,
               shortcuts: normalizeShortcuts(incoming.shortcuts),
-            } as Partial<SettingsState>;
+            };
           }
           if ((version ?? 0) < 5) {
             incoming = {
               ...incoming,
               desktopMiniWindowEnabled: false,
-            } as Partial<SettingsState>;
+            };
           }
           if ((version ?? 0) < 7) {
             incoming = {
               ...incoming,
               autoLyrics: false,
-            } as Partial<SettingsState>;
+            };
           }
-          incoming = {
-            ...incoming,
-            libraryFolders: mergeLibraryFolders([], incoming.libraryFolders ?? []),
-            shortcuts: normalizeShortcuts(incoming.shortcuts),
-          } as Partial<SettingsState>;
-          const parsed = SettingsSchema.safeParse(incoming);
-          if (parsed.success) {
-            return parsed.data as SettingsState;
-          }
-          console.warn('Failed to parse some settings from storage', parsed.error);
-          return incoming as SettingsState;
+          return incoming;
         },
       },
     ),

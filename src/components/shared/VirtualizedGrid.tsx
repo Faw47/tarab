@@ -3,6 +3,7 @@ import { type KeyboardEvent, memo, useCallback, useEffect, useMemo, useRef, useS
 
 interface VirtualizedGridProps<T> {
   items: T[];
+  ariaLabel: string;
   minColumnWidth: number;
   rowHeight?: number;
   overscan?: number;
@@ -45,6 +46,7 @@ const MemoVirtualizedGridCell = memo(VirtualizedGridCell) as typeof VirtualizedG
 
 export function VirtualizedGrid<T>({
   items,
+  ariaLabel,
   minColumnWidth,
   rowHeight = DEFAULT_ROW_HEIGHT,
   overscan = 3,
@@ -178,7 +180,7 @@ export function VirtualizedGrid<T>({
     <div
       ref={containerRef}
       role="grid"
-      aria-label="Library items"
+      aria-label={ariaLabel}
       aria-colcount={columns}
       aria-rowcount={rowCount}
       tabIndex={0}
@@ -193,6 +195,7 @@ export function VirtualizedGrid<T>({
       }}
     >
       <div
+        role="presentation"
         style={{
           height: `${rowVirtualizer.getTotalSize()}px`,
           width: '100%',

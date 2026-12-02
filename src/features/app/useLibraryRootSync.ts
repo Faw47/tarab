@@ -1,6 +1,7 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useRef, useState, useSyncExternalStore } from 'react';
 import { logError, reportError } from '../../lib/report-error';
 import { listLibraryGrants, syncLyricsIndex } from '../../lib/tauri-commands';
+import { useSettingsStore } from '../../store/settings-store';
 import type { Track } from '../../types';
 
 interface UseLibraryRootSyncOptions {
@@ -18,8 +19,13 @@ export function useLibraryRootSync({
 }: UseLibraryRootSyncOptions) {
   const [libraryRootsReady, setLibraryRootsReady] = useState(false);
   const syncedLyricsRootKeyRef = useRef<string | null>(null);
+  const settingsHydrated = useSyncExternalStore(
+    useSettingsStore.persist.onFinishHydration,
+    useSettingsStore.persist.hasHydrated,
+  );
 
   useEffect(() => {
+    if (!settingsHydrated) return;
     let cancelled = false;
 
     const syncRoots = async () => {
@@ -63,7 +69,7 @@ export function useLibraryRootSync({
     return () => {
       cancelled = true;
     };
-  }, [libraryFolders, setLibraryFolders]);
+  }, [libraryFolders, setLibraryFolders, settingsHydrated]);
 
   useEffect(() => {
     if (!libraryRootsReady || libraryFolders.length === 0 || libraryTracks.length === 0) return;

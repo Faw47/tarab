@@ -1,5 +1,6 @@
+import { warn } from '@tauri-apps/plugin-log';
 import { describe, expect, it, vi } from 'vitest';
-import { formatErrorLog, safeStringify } from './logger';
+import { formatErrorLog, logger, safeStringify } from './logger';
 
 vi.mock('@tauri-apps/plugin-log', () => ({
   attachConsole: vi.fn(),
@@ -33,5 +34,16 @@ describe('logger redaction', () => {
     expect(formatted).toContain('"token":"[redacted]"');
     expect(formatted).not.toContain('Stack:');
     expect(formatted).not.toContain('secret.txt');
+  });
+
+  it('redacts local paths in plain warnings, errors, and included stack traces', () => {
+    logger.warn('library', 'Could not open /home/listener/Music/private.flac');
+    expect(warn).toHaveBeenCalledWith('[library] [redacted]');
+
+    const error = new Error('Could not open C:/Users/listener/Music/private.flac');
+    error.stack = 'at read (C:\\Users\\listener\\Music\\private.flac:1)';
+    const formatted = formatErrorLog('library', 'Playback failed', error, undefined, true);
+
+    expect(formatted).toBe('[library] Playback failed | Error: [redacted] | Stack: [redacted]');
   });
 });

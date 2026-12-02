@@ -1,5 +1,9 @@
 import { act, renderHook, waitFor } from '@testing-library/react';
+import { StrictMode } from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { startPlayback } from '../../../lib/playback-actions';
+import { dbGetTrackByPublicId } from '../../../lib/tauri-commands';
+import { mapDbTrackToTrack } from '../../library/api';
 import { useDeepLinkBridge } from '../useDeepLinkBridge';
 
 const { getInitialMock, listenMock } = vi.hoisted(() => ({
@@ -18,7 +22,7 @@ vi.mock('../../../platform/deepLinks', () => ({
 vi.mock('../../../platform/logger', () => ({
   logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn() },
 }));
-vi.mock('../../../lib/playback-actions', () => ({ startPlayback: vi.fn() }));
+vi.mock('../../../lib/playback-actions', () => ({ startPlayback: vi.fn(async () => undefined) }));
 vi.mock('../../../lib/tauri-commands', () => ({ dbGetTrackByPublicId: vi.fn() }));
 vi.mock('../../../lib/report-error', () => ({ reportError: vi.fn() }));
 vi.mock('../../library/api', () => ({ mapDbTrackToTrack: vi.fn() }));
@@ -31,13 +35,50 @@ describe('useDeepLinkBridge repeated opens (QA-13)', () => {
     listenMock.mockImplementation(async (handler: (url: string) => void) => {
       onLink = handler;
       return () => {
-        onLink = null;
+        if (onLink === handler) onLink = null;
       };
     });
   });
 
   afterEach(() => {
     vi.restoreAllMocks();
+  });
+
+  it.each([
+    'a'.repeat(64),
+    `v2-${'a'.repeat(64)}`,
+  ])('requires confirmation for %s', async (publicId) => {
+    const track = {
+      id: 'track-1',
+      filePath: '/music/song.flac',
+      title: 'Linked song',
+      artist: 'Artist',
+      album: 'Album',
+      duration: 10,
+      year: null,
+      hasCoverArt: false,
+      dateAdded: 1,
+    };
+    vi.mocked(dbGetTrackByPublicId).mockResolvedValue(
+      {} as NonNullable<Awaited<ReturnType<typeof dbGetTrackByPublicId>>>,
+    );
+    vi.mocked(mapDbTrackToTrack).mockReturnValue(track);
+    const onSearch = vi.fn();
+    const { result } = renderHook(() => useDeepLinkBridge({ onSearch }));
+    await waitFor(() => expect(onLink).not.toBeNull());
+
+    act(() => onLink?.(`tarab://open/play?id=${publicId}`));
+    await waitFor(() => expect(result.current?.message).toContain('Linked song'));
+    expect(startPlayback).not.toHaveBeenCalled();
+    act(() => result.current?.onCancel());
+    expect(result.current).toBeNull();
+    expect(startPlayback).not.toHaveBeenCalled();
+
+    act(() => onLink?.(`tarab://open/play?id=${publicId}`));
+    await waitFor(() => expect(result.current?.confirmLabel).toBe('Play'));
+    await act(async () => result.current?.onConfirm());
+    expect(startPlayback).toHaveBeenCalledExactlyOnceWith(track);
+    expect(result.current).toBeNull();
   });
 
   it('accepts the same URL again later in the session', async () => {
@@ -55,6 +96,36 @@ describe('useDeepLinkBridge repeated opens (QA-13)', () => {
     expect(onSearch).toHaveBeenCalledTimes(2);
     expect(onSearch).toHaveBeenNthCalledWith(1, 'Fairuz');
     expect(onSearch).toHaveBeenNthCalledWith(2, 'Fairuz');
+  });
+
+  it('handles each startup link once under Strict Mode', async () => {
+    const onSearch = vi.fn();
+    getInitialMock.mockResolvedValue(['tarab://open/search?q=Fairuz']);
+    renderHook(() => useDeepLinkBridge({ onSearch }), { wrapper: StrictMode });
+
+    await waitFor(() => expect(onSearch).toHaveBeenCalled());
+    expect(onSearch).toHaveBeenCalledExactlyOnceWith('Fairuz');
+  });
+
+  it('keeps new links received while the startup links are loading', async () => {
+    const startup = 'tarab://open/search?q=Fairuz';
+    const onSearch = vi.fn();
+    let finish: (urls: string[]) => void = () => {};
+    getInitialMock.mockReturnValueOnce(
+      new Promise<string[]>((resolve) => {
+        finish = resolve;
+      }),
+    );
+    renderHook(() => useDeepLinkBridge({ onSearch }));
+    await waitFor(() => expect(getInitialMock).toHaveBeenCalled());
+
+    act(() => {
+      onLink?.(startup);
+      onLink?.('tarab://open/search?q=Asmahan');
+    });
+    await act(async () => finish([startup]));
+
+    expect(onSearch.mock.calls).toEqual([['Fairuz'], ['Asmahan']]);
   });
 
   it('deduplicates only one startup mirror, not every subsequent opening', async () => {

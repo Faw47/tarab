@@ -1,10 +1,12 @@
-import { fireEvent, render, screen, within } from '@testing-library/react';
+import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { PlaylistDetail, PlaylistEntry, PlaylistSummary } from '../../../types';
 import { PlaylistsView, playlistTypeLabel, trackCountLabel } from '../PlaylistsView';
 
-const { startPlaybackMock, state } = vi.hoisted(() => ({
+const { startPlaybackMock, removeTracksMock, reorderTracksMock, state } = vi.hoisted(() => ({
   startPlaybackMock: vi.fn(async () => 1),
+  removeTracksMock: vi.fn(async () => undefined),
+  reorderTracksMock: vi.fn(async () => undefined),
   state: { summaries: [] as unknown[], detail: null as unknown },
 }));
 
@@ -28,8 +30,8 @@ vi.mock('../../../features/playlists/mutations', () => {
     usePinPlaylistMutation: mutation,
     useRelinkPlaylistTrackMutation: mutation,
     useRemoveMissingTracksMutation: mutation,
-    useRemoveTracksMutation: mutation,
-    useReorderPlaylistTracksMutation: mutation,
+    useRemoveTracksMutation: () => ({ ...mutation(), mutateAsync: removeTracksMock }),
+    useReorderPlaylistTracksMutation: () => ({ ...mutation(), mutateAsync: reorderTracksMock }),
     useSyncPlaylistMutation: mutation,
     useUpdatePlaylistMutation: mutation,
   };
@@ -57,7 +59,11 @@ function setPlaylist(entries: PlaylistEntry[], playlistType: PlaylistSummary['pl
     updatedAt: 0,
   };
   state.summaries = [summary];
-  state.detail = { ...summary, entries } as unknown as PlaylistDetail;
+  state.detail = {
+    ...summary,
+    entries,
+    trackIds: entries.map((item) => item.trackId),
+  } satisfies PlaylistDetail;
 }
 
 describe('PlaylistsView (FE-26)', () => {
@@ -96,6 +102,43 @@ describe('PlaylistsView (FE-26)', () => {
     );
   });
 
+  it('moves an entry against the complete shown order even when positions have gaps', () => {
+    setPlaylist([entry(2), entry(4, false), entry(8)], 'Manual');
+    render(<PlaylistsView />);
+    fireEvent.click(screen.getByRole('button', { name: /Road trip/ }));
+
+    expect(screen.getByRole('button', { name: 'Move Song 2 up' })).toBeDisabled();
+    expect(screen.getByRole('button', { name: 'Move Song 8 down' })).toBeDisabled();
+    fireEvent.change(screen.getByRole('textbox', { name: 'Search this playlist' }), {
+      target: { value: 'Song 4' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'Move Song 4 down' }));
+
+    expect(reorderTracksMock).toHaveBeenCalledWith({
+      playlistId: 'p1',
+      expectedTrackIds: ['t2', 't4', 't8'],
+      trackIds: ['t2', 't8', 't4'],
+      mutationId: expect.any(String),
+    });
+  });
+
+  it('removes the selected entries with a mutation ID', async () => {
+    setPlaylist([entry(0), entry(1, false)], 'Manual');
+    render(<PlaylistsView />);
+    fireEvent.click(screen.getByRole('button', { name: /Road trip/ }));
+    fireEvent.click(screen.getByRole('checkbox', { name: 'Select Song 1' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Remove 1' }));
+
+    expect(removeTracksMock).toHaveBeenCalledWith({
+      playlistId: 'p1',
+      trackIds: ['t1'],
+      mutationId: expect.any(String),
+    });
+    await waitFor(() =>
+      expect(screen.getByRole('checkbox', { name: 'Select Song 1' })).not.toBeChecked(),
+    );
+  });
+
   it('virtualizes long playlists', () => {
     // jsdom has no layout; give the scroll container a size so the virtualizer renders a window.
     const rect = vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockReturnValue({
@@ -122,7 +165,7 @@ describe('PlaylistsView (FE-26)', () => {
     expect(rendered).toBeGreaterThan(0);
     expect(rendered).toBeLessThan(200);
     const items = within(list).getAllByRole('listitem');
-    expect(items.length).toBeGreaterThan(0);
+    expect(items).toHaveLength(rendered);
     expect(items[0]).toHaveAttribute('aria-setsize', '2000');
     expect(items[0]).toHaveAttribute('aria-posinset', '1');
     rect.mockRestore();

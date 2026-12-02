@@ -2,15 +2,17 @@ use lofty::config::WriteOptions;
 use lofty::file::TaggedFileExt;
 use lofty::picture::{MimeType, Picture, PictureType};
 use lofty::prelude::*;
-use lofty::probe::Probe;
 use lofty::tag::{Accessor, ItemKey, Tag};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::fs::File;
+use std::io::Seek;
 use std::path::{Path, PathBuf};
 use tauri::async_runtime::spawn_blocking;
 use tauri::State;
 
 use crate::file_ops::{ensure_existing_path_allowed, replace_file_atomically, SharedLibraryRoots};
+use crate::metadata::{read_audio_tags, read_genres, read_resolved_audio_tags};
 
 fn is_standard_key(key: &ItemKey) -> bool {
     matches!(
@@ -121,10 +123,7 @@ fn read_full_tags_checked(file_path: String, roots: Vec<PathBuf>) -> Result<TagI
     let path = Path::new(&file_path);
     let target_path = ensure_existing_path_allowed(path, &roots, "read tags")?;
 
-    let tagged_file = Probe::open(&target_path)
-        .map_err(|e| format!("Failed to open file: {}", e))?
-        .read()
-        .map_err(|e| format!("Failed to read file: {}", e))?;
+    let tagged_file = read_resolved_audio_tags(&target_path)?;
 
     let properties = tagged_file.properties();
     let tag = tagged_file
@@ -168,7 +167,8 @@ fn read_full_tags_checked(file_path: String, roots: Vec<PathBuf>) -> Result<TagI
         tag_info.total_tracks = tag.track_total();
         tag_info.disc_number = tag.disk();
         tag_info.total_discs = tag.disk_total();
-        tag_info.genre = tag.genre().map(|s| s.to_string());
+        let genres = read_genres(tag).join("; ");
+        tag_info.genre = (!genres.is_empty()).then_some(genres);
 
         // Get album artist
         if let Some(item) = tag.get(&ItemKey::AlbumArtist) {
@@ -244,11 +244,14 @@ fn write_tags_checked(
 ) -> Result<(), String> {
     let path = Path::new(&file_path);
     let target_path = ensure_existing_path_allowed(path, roots, "write tags")?;
+    replace_file_atomically(&target_path, true, |staged| {
+        update_staged_tags(staged, &target_path, updates)
+    })
+}
 
-    let mut tagged_file = Probe::open(&target_path)
-        .map_err(|e| format!("Failed to open file: {}", e))?
-        .read()
-        .map_err(|e| format!("Failed to read file: {}", e))?;
+fn update_staged_tags(staged: &mut File, path: &Path, updates: TagUpdate) -> Result<(), String> {
+    let mut tagged_file =
+        read_audio_tags(staged, path).map_err(|error| format!("Failed to read file: {error}"))?;
 
     // Get or create primary tag
     let tag_type = tagged_file.primary_tag_type();
@@ -339,12 +342,10 @@ fn write_tags_checked(
         tag.push_picture(picture);
     }
 
-    // Write the tags into a copy and swap it in, so a crash or full disk cannot corrupt the file.
-    replace_file_atomically(&target_path, true, |staged| {
-        tagged_file
-            .save_to_path(staged, WriteOptions::default())
-            .map_err(|e| format!("Failed to save tags: {}", e))
-    })
+    staged.rewind().map_err(|error| error.to_string())?;
+    tagged_file
+        .save_to(staged, WriteOptions::default())
+        .map_err(|error| format!("Failed to save tags: {error}"))
 }
 
 #[tauri::command]
@@ -415,22 +416,18 @@ fn remove_cover_art_checked(file_path: &str, roots: &[PathBuf]) -> Result<(), St
     let path = Path::new(file_path);
     let target_path = ensure_existing_path_allowed(path, roots, "remove cover art")?;
 
-    let mut tagged_file = Probe::open(&target_path)
-        .map_err(|e| format!("Failed to open file: {}", e))?
-        .read()
-        .map_err(|e| format!("Failed to read file: {}", e))?;
-
-    let tag_type = tagged_file.primary_tag_type();
-    if let Some(tag) = tagged_file.tag_mut(tag_type) {
-        // Remove all pictures
-        while !tag.pictures().is_empty() {
-            tag.remove_picture(0);
-        }
-    }
-
     replace_file_atomically(&target_path, true, |staged| {
+        let mut tagged_file = read_audio_tags(staged, &target_path)
+            .map_err(|error| format!("Failed to read file: {error}"))?;
+        let tag_type = tagged_file.primary_tag_type();
+        if let Some(tag) = tagged_file.tag_mut(tag_type) {
+            while !tag.pictures().is_empty() {
+                tag.remove_picture(0);
+            }
+        }
+        staged.rewind().map_err(|error| error.to_string())?;
         tagged_file
-            .save_to_path(staged, WriteOptions::default())
+            .save_to(staged, WriteOptions::default())
             .map_err(|e| format!("Failed to save: {}", e))
     })
 }
@@ -504,6 +501,26 @@ mod tests {
         assert!(tag.title().is_none());
         assert_eq!(tag.year(), None);
         assert_eq!(tag.disk_total(), None);
+    }
+
+    #[test]
+    fn tag_editor_displays_all_genres() {
+        let dir = temp_dir("genres");
+        let path = dir.join("genres.wav");
+        fs::write(&path, minimal_wav()).expect("write WAV");
+        let mut tag = lofty::id3::v2::Id3v2Tag::new();
+        tag.set_genre("Rock\0Jazz".to_string());
+        tag.save_to_path(&path, WriteOptions::default())
+            .expect("write genres");
+
+        let info = read_full_tags_checked(
+            path.to_string_lossy().into_owned(),
+            vec![fs::canonicalize(&dir).expect("library root")],
+        )
+        .expect("read editable tags");
+        fs::remove_dir_all(dir).expect("remove temporary file");
+
+        assert_eq!(info.genre.as_deref(), Some("Rock; Jazz"));
     }
 
     #[test]

@@ -3,6 +3,9 @@ import { memo } from 'react';
 import { useSettingsStore } from '../../../store/settings-store';
 import { SettingsSection, SettingsSwitch } from '../primitives';
 
+const ONLINE_LYRICS_DESCRIPTION =
+  'Send the track title, artist, album, and duration to LRCLIB when local lyrics are missing.';
+
 export const LibraryAutomationSection = memo(function LibraryAutomationSection() {
   const autoWatch = useSettingsStore((s) => s.autoWatch);
   const autoLyrics = useSettingsStore((s) => s.autoLyrics);
@@ -29,8 +32,8 @@ export const LibraryAutomationSection = memo(function LibraryAutomationSection()
         onChange={setAutoLyrics}
         description={
           lyricsEnabled
-            ? 'Send the track title, artist, album, and duration to LRCLIB when local lyrics are missing.'
-            : 'Enable Lyrics in Appearance to display them.'
+            ? ONLINE_LYRICS_DESCRIPTION
+            : `${ONLINE_LYRICS_DESCRIPTION} Enable Lyrics in Appearance to display them.`
         }
       />
     </SettingsSection>

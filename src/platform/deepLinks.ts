@@ -16,7 +16,7 @@ export const deepLinks = {
     try {
       logger.debug(DOMAIN, 'Subscribing to deep links');
       return await onOpenUrl((urls) => {
-        logger.info(DOMAIN, 'Deep link received', { urls });
+        logger.info(DOMAIN, 'Deep link received', { count: urls.length });
         urls.forEach(onLink);
       });
     } catch (err) {

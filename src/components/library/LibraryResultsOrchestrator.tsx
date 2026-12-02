@@ -360,7 +360,7 @@ const AlbumTile = memo(function AlbumTile({
             <Play className="h-4 w-4" fill="currentColor" strokeWidth={3} />
           </button>
           <div className="absolute left-2 top-2 z-20 border border-white bg-black px-1 py-0.5 text-[12px] font-black leading-none tracking-widest text-white shadow-[2px_2px_0_0_#000]">
-            {album.count} {album.count === 1 ? 'FILE' : 'FILES'}
+            {album.count} {album.count === 1 ? 'TRACK' : 'TRACKS'}
           </div>
         </div>
         <div
@@ -742,6 +742,7 @@ export const LibraryResultsOrchestrator = memo(function LibraryResultsOrchestrat
     return (
       <VirtualizedGrid
         items={tracks}
+        ariaLabel="Library tracks"
         minColumnWidth={isNeo ? 150 : 160}
         rowHeight={isNeo ? 250 : 245}
         className={cn(isNeo ? 'px-1 pt-4 pb-8' : 'pb-8')}
@@ -823,6 +824,7 @@ export const LibraryResultsOrchestrator = memo(function LibraryResultsOrchestrat
               </div>
               <VirtualizedGrid
                 items={archiveAlbums}
+                ariaLabel="All albums"
                 minColumnWidth={180}
                 rowHeight={245}
                 className="library-v2-albums-archive-grid"
@@ -852,6 +854,7 @@ export const LibraryResultsOrchestrator = memo(function LibraryResultsOrchestrat
     return (
       <VirtualizedGrid
         items={albums}
+        ariaLabel="Library albums"
         minColumnWidth={165}
         rowHeight={270}
         className="px-1 pt-6 pb-12"
@@ -884,6 +887,7 @@ export const LibraryResultsOrchestrator = memo(function LibraryResultsOrchestrat
     return (
       <VirtualizedGrid
         items={artists}
+        ariaLabel="Library artists"
         minColumnWidth={isNeo ? 165 : 155}
         rowHeight={isNeo ? 270 : 245}
         className={cn(isNeo ? 'px-1 pt-6 pb-12' : 'pb-10')}

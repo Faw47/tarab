@@ -1,22 +1,25 @@
+use parking_lot::Mutex;
 use rayon::prelude::*;
 use serde::Serialize;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 use tauri::async_runtime::spawn_blocking;
 use tauri::{AppHandle, Emitter, Manager};
 use walkdir::WalkDir;
 
 use crate::file_ops::{ensure_existing_path_allowed, SharedLibraryRoots};
 
-pub const SUPPORTED_EXTENSIONS: [&str; 9] = [
-    "mp3", "flac", "wav", "ogg", "m4a", "aac", "aiff", "alac", "wma",
+pub const SUPPORTED_EXTENSIONS: [&str; 10] = [
+    "mp3", "flac", "wav", "ogg", "opus", "m4a", "aac", "aiff", "aif", "alac",
 ];
 const MAX_SCAN_DEPTH: usize = 64;
 const MAX_SCAN_ENTRIES: usize = 1_000_000;
 const MAX_SCAN_AUDIO_BYTES: u64 = 10 * 1024 * 1024 * 1024 * 1024;
 const SCAN_PATH_CHUNK_SIZE: usize = 500;
 const SCAN_PATH_CHUNK_EVENT: &str = "library-scan-path-chunk";
+const RECONCILIATION_LIFETIME: Duration = Duration::from_secs(30 * 60);
 
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -29,19 +32,21 @@ struct LibraryScanPathChunk {
 const MAX_REPORTED_TRAVERSAL_ERRORS: usize = 50;
 
 /// An entry the walk could not read (for example `System Volume Information`). The scan
-/// continues, and the renderer marks the traversal incomplete so reconcile keeps missing rows.
+/// continues, and native reconciliation keeps rows the walk did not see.
 #[derive(Debug, Clone, Serialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct ScanTraversalError {
-    path: Option<String>,
-    message: String,
+    pub(crate) path: Option<String>,
+    pub(crate) message: String,
 }
 
 #[derive(Debug, Default)]
-struct CollectedAudioFiles {
-    paths: Vec<String>,
-    traversal_errors: Vec<ScanTraversalError>,
-    skipped_errors: usize,
+pub(crate) struct CollectedAudioFiles {
+    pub(crate) folder_path: String,
+    pub(crate) canonical_folder: PathBuf,
+    pub(crate) paths: Vec<String>,
+    pub(crate) traversal_errors: Vec<ScanTraversalError>,
+    pub(crate) skipped_errors: usize,
 }
 
 impl CollectedAudioFiles {
@@ -61,16 +66,147 @@ impl CollectedAudioFiles {
 #[serde(rename_all = "camelCase")]
 pub struct LibraryScanStreamSummary {
     scan_id: String,
+    reconcile_id: Option<String>,
     path_count: usize,
     traversal_errors: Vec<ScanTraversalError>,
     /// Traversal errors beyond the reported ones.
     skipped_error_count: usize,
 }
 
-pub type SharedLibraryScanControl = Arc<AtomicBool>;
+struct ReconcileSession {
+    scan_id: String,
+    reconcile_id: String,
+    cancelled: Arc<AtomicBool>,
+    traversal: Option<CollectedAudioFiles>,
+    expires_at: Option<Instant>,
+}
+
+#[derive(Default)]
+pub struct LibraryScanControl {
+    import_cancelled: AtomicBool,
+    reconciliation: Mutex<Option<ReconcileSession>>,
+}
+
+impl LibraryScanControl {
+    fn start_reconciliation(&self, scan_id: String) -> Result<(String, Arc<AtomicBool>), String> {
+        let mut active = self.reconciliation.lock();
+        Self::expire_reconciliation(&mut active);
+        if active
+            .as_ref()
+            .is_some_and(|session| session.scan_id == scan_id)
+        {
+            return Err("Library scan identifier is already in use".to_string());
+        }
+        let reconcile_id = format!("{:032x}", rand::random::<u128>());
+        let cancelled = Arc::new(AtomicBool::new(false));
+        if let Some(previous) = active.replace(ReconcileSession {
+            scan_id,
+            reconcile_id: reconcile_id.clone(),
+            cancelled: cancelled.clone(),
+            traversal: None,
+            expires_at: None,
+        }) {
+            previous.cancelled.store(true, Ordering::Relaxed);
+        }
+        Ok((reconcile_id, cancelled))
+    }
+
+    fn complete_reconciliation(
+        &self,
+        reconcile_id: &str,
+        traversal: CollectedAudioFiles,
+    ) -> Result<(), String> {
+        let mut active = self.reconciliation.lock();
+        let session = active
+            .as_mut()
+            .filter(|session| session.reconcile_id == reconcile_id)
+            .ok_or_else(|| "Library scan cancelled".to_string())?;
+        session.traversal = Some(traversal);
+        session.expires_at = Some(Instant::now() + RECONCILIATION_LIFETIME);
+        Ok(())
+    }
+
+    fn expire_reconciliation(active: &mut Option<ReconcileSession>) {
+        if active
+            .as_ref()
+            .and_then(|session| session.expires_at)
+            .is_some_and(|deadline| Instant::now() >= deadline)
+        {
+            if let Some(session) = active.take() {
+                session.cancelled.store(true, Ordering::Relaxed);
+            }
+        }
+    }
+
+    pub(crate) fn take_traversal(
+        &self,
+        reconcile_id: &str,
+    ) -> Result<(CollectedAudioFiles, Arc<AtomicBool>), String> {
+        let mut active = self.reconciliation.lock();
+        Self::expire_reconciliation(&mut active);
+        let session = active
+            .as_mut()
+            .filter(|session| session.reconcile_id == reconcile_id)
+            .ok_or_else(|| {
+                "Library scan session is no longer available. Rescan the folder.".to_string()
+            })?;
+        let traversal = session.traversal.take().ok_or_else(|| {
+            "Library scan session has no completed traversal. Rescan the folder.".to_string()
+        })?;
+        Ok((traversal, session.cancelled.clone()))
+    }
+
+    pub(crate) fn commit_reconciliation<T>(
+        &self,
+        reconcile_id: &str,
+        commit: impl FnOnce() -> T,
+    ) -> Result<T, String> {
+        let mut active = self.reconciliation.lock();
+        Self::expire_reconciliation(&mut active);
+        if active
+            .as_ref()
+            .is_none_or(|session| session.reconcile_id != reconcile_id)
+        {
+            return Err("Library scan cancelled or expired before reconciliation committed".into());
+        }
+        // Serialize the commit with cancellation and the start of another scan.
+        let result = commit();
+        active.take();
+        Ok(result)
+    }
+
+    pub(crate) fn finish_reconciliation(&self, reconcile_id: &str) {
+        let mut active = self.reconciliation.lock();
+        if active
+            .as_ref()
+            .is_some_and(|session| session.reconcile_id == reconcile_id)
+        {
+            active.take();
+        }
+    }
+
+    fn cancel(&self, scan_id: Option<&str>) {
+        match scan_id {
+            Some(scan_id) => {
+                let mut active = self.reconciliation.lock();
+                if active
+                    .as_ref()
+                    .is_some_and(|session| session.scan_id == scan_id)
+                {
+                    if let Some(session) = active.take() {
+                        session.cancelled.store(true, Ordering::Relaxed);
+                    }
+                }
+            }
+            None => self.import_cancelled.store(true, Ordering::Relaxed),
+        }
+    }
+}
+
+pub type SharedLibraryScanControl = Arc<LibraryScanControl>;
 
 pub fn create_library_scan_control() -> SharedLibraryScanControl {
-    Arc::new(AtomicBool::new(false))
+    Arc::new(LibraryScanControl::default())
 }
 
 #[cfg(windows)]
@@ -83,7 +219,10 @@ fn normalize_library_path(path: &Path) -> String {
     path.to_string_lossy().into_owned()
 }
 
-fn ensure_scan_folder_allowed(folder_path: &str, roots: &[PathBuf]) -> Result<(), String> {
+pub(crate) fn ensure_scan_folder_allowed(
+    folder_path: &str,
+    roots: &[PathBuf],
+) -> Result<PathBuf, String> {
     let path = Path::new(folder_path);
 
     if !path.exists() {
@@ -94,8 +233,7 @@ fn ensure_scan_folder_allowed(folder_path: &str, roots: &[PathBuf]) -> Result<()
         return Err(format!("Path is not a directory: {}", folder_path));
     }
 
-    ensure_existing_path_allowed(path, roots, "scan library folder")?;
-    Ok(())
+    ensure_existing_path_allowed(path, roots, "scan library folder")
 }
 
 fn is_supported_audio_path(path: &Path) -> bool {
@@ -105,16 +243,6 @@ fn is_supported_audio_path(path: &Path) -> bool {
         .unwrap_or(false)
 }
 
-fn is_allowed_scan_file(path: &Path, roots: &[PathBuf]) -> bool {
-    match ensure_existing_path_allowed(path, roots, "scan library file") {
-        Ok(_) => true,
-        Err(err) => {
-            eprintln!("Skipped library file during scan: {}", err);
-            false
-        }
-    }
-}
-
 fn collect_audio_files(
     folder_path: &str,
     follow_links: bool,
@@ -122,14 +250,17 @@ fn collect_audio_files(
     force_parallel: bool,
     cancelled: &AtomicBool,
 ) -> Result<CollectedAudioFiles, String> {
-    ensure_scan_folder_allowed(folder_path, roots)?;
+    let canonical_folder = ensure_scan_folder_allowed(folder_path, roots)?;
     let path = Path::new(folder_path);
 
-    let mut collected = CollectedAudioFiles::default();
     let mut entries = Vec::new();
+    let mut collected = CollectedAudioFiles {
+        folder_path: folder_path.to_owned(),
+        ..Default::default()
+    };
     let mut visited_entries = 0_usize;
     let mut audio_bytes = 0_u64;
-    for entry in WalkDir::new(path)
+    for entry in WalkDir::new(&canonical_folder)
         .max_depth(MAX_SCAN_DEPTH)
         .follow_links(follow_links)
         .into_iter()
@@ -164,43 +295,58 @@ fn collect_audio_files(
         if !entry.file_type().is_file() {
             continue;
         }
-        if is_supported_audio_path(entry.path()) {
-            let bytes = match entry.metadata() {
-                Ok(metadata) => metadata.len(),
-                Err(error) => {
-                    collected.record_error(
-                        Some(entry.path()),
-                        format!("Failed to inspect audio file: {}", error),
-                    );
-                    continue;
-                }
-            };
-            audio_bytes = audio_bytes.saturating_add(bytes);
-            if audio_bytes > MAX_SCAN_AUDIO_BYTES {
-                return Err("Library scan exceeded the total audio byte limit".to_string());
+        if !is_supported_audio_path(entry.path()) {
+            continue;
+        }
+        let bytes = match entry.metadata() {
+            Ok(metadata) => metadata.len(),
+            Err(error) => {
+                collected.record_error(
+                    Some(entry.path()),
+                    format!("Failed to inspect audio file: {}", error),
+                );
+                continue;
             }
+        };
+        audio_bytes = audio_bytes.saturating_add(bytes);
+        if audio_bytes > MAX_SCAN_AUDIO_BYTES {
+            return Err("Library scan exceeded the total audio byte limit".to_string());
         }
         entries.push(entry);
     }
 
-    let include_entry = |entry: &walkdir::DirEntry| {
-        is_supported_audio_path(entry.path()) && is_allowed_scan_file(entry.path(), roots)
+    let scan_file = |entry: &walkdir::DirEntry| {
+        let relative = entry
+            .path()
+            .strip_prefix(&canonical_folder)
+            .map_err(|_| "Could not resolve the path within the scan folder".to_string())?;
+        // Keep the spelling used by existing library rows, including followed directory aliases.
+        let library_path = path.join(relative);
+        if library_path.to_str().is_none() {
+            return Err("Audio file path cannot be represented as UTF-8".to_string());
+        }
+        ensure_existing_path_allowed(entry.path(), roots, "scan library file")?;
+        Ok(normalize_library_path(&library_path))
     };
 
-    collected.paths = if force_parallel || entries.len() >= 1_500 {
-        entries
-            .par_iter()
-            .filter(|entry| include_entry(entry))
-            .map(|entry| normalize_library_path(entry.path()))
-            .collect()
+    let files: Vec<_> = if force_parallel || entries.len() >= 1_500 {
+        entries.par_iter().map(scan_file).collect()
     } else {
-        entries
-            .iter()
-            .filter(|entry| include_entry(entry))
-            .map(|entry| normalize_library_path(entry.path()))
-            .collect()
+        entries.iter().map(scan_file).collect()
     };
-
+    for (entry, file) in entries.iter().zip(files) {
+        match file {
+            Ok(path) => collected.paths.push(path),
+            Err(error) => collected.record_error(Some(entry.path()), error),
+        }
+    }
+    if cancelled.load(Ordering::Relaxed) {
+        return Err("Library scan cancelled before traversal completed".to_string());
+    }
+    if ensure_scan_folder_allowed(folder_path, roots)? != canonical_folder {
+        return Err("Library scan folder changed during traversal".to_string());
+    }
+    collected.canonical_folder = canonical_folder;
     Ok(collected)
 }
 
@@ -219,18 +365,17 @@ fn validate_scan_id(scan_id: &str) -> Result<(), String> {
 fn emit_scan_paths(
     app: &AppHandle,
     scan_id: String,
-    collected: CollectedAudioFiles,
+    reconcile_id: Option<String>,
+    collected: &CollectedAudioFiles,
+    cancelled: &AtomicBool,
 ) -> Result<LibraryScanStreamSummary, String> {
-    let CollectedAudioFiles {
-        paths,
-        traversal_errors,
-        skipped_errors,
-    } = collected;
-    let path_count = paths.len();
     let main = app
         .get_webview_window("main")
         .ok_or_else(|| "Main window is not available for scan results".to_string())?;
-    for chunk in paths.chunks(SCAN_PATH_CHUNK_SIZE) {
+    for chunk in collected.paths.chunks(SCAN_PATH_CHUNK_SIZE) {
+        if cancelled.load(Ordering::Relaxed) {
+            return Err("Library scan cancelled while streaming paths".into());
+        }
         main.emit(
             SCAN_PATH_CHUNK_EVENT,
             LibraryScanPathChunk {
@@ -242,9 +387,10 @@ fn emit_scan_paths(
     }
     Ok(LibraryScanStreamSummary {
         scan_id,
-        path_count,
-        traversal_errors,
-        skipped_error_count: skipped_errors,
+        reconcile_id,
+        path_count: collected.paths.len(),
+        traversal_errors: collected.traversal_errors.clone(),
+        skipped_error_count: collected.skipped_errors,
     })
 }
 
@@ -254,25 +400,22 @@ pub async fn scan_library(
     scan_id: String,
     folder_path: String,
     follow_links: Option<bool>,
+    for_reconciliation: Option<bool>,
     roots_state: tauri::State<'_, SharedLibraryRoots>,
     scan_control: tauri::State<'_, SharedLibraryScanControl>,
 ) -> Result<LibraryScanStreamSummary, String> {
-    validate_scan_id(&scan_id)?;
     let roots = roots_state.inner().read().roots.clone();
-    let scan_control = scan_control.inner().clone();
-    scan_control.store(false, Ordering::Relaxed);
-    let paths = spawn_blocking(move || {
-        collect_audio_files(
-            &folder_path,
-            follow_links.unwrap_or(false),
-            &roots,
-            false,
-            &scan_control,
-        )
-    })
+    run_library_scan(
+        app,
+        scan_id,
+        folder_path,
+        follow_links.unwrap_or(false),
+        false,
+        for_reconciliation.unwrap_or(false),
+        roots,
+        scan_control.inner().clone(),
+    )
     .await
-    .map_err(|e| e.to_string())??;
-    emit_scan_paths(&app, scan_id, paths)
 }
 
 #[tauri::command]
@@ -284,27 +427,93 @@ pub async fn scan_library_parallel(
     roots_state: tauri::State<'_, SharedLibraryRoots>,
     scan_control: tauri::State<'_, SharedLibraryScanControl>,
 ) -> Result<LibraryScanStreamSummary, String> {
-    validate_scan_id(&scan_id)?;
     let roots = roots_state.inner().read().roots.clone();
-    let scan_control = scan_control.inner().clone();
-    scan_control.store(false, Ordering::Relaxed);
-    let paths = spawn_blocking(move || {
-        collect_audio_files(
+    run_library_scan(
+        app,
+        scan_id,
+        folder_path,
+        follow_links.unwrap_or(false),
+        true,
+        false,
+        roots,
+        scan_control.inner().clone(),
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_library_scan(
+    app: AppHandle,
+    scan_id: String,
+    folder_path: String,
+    follow_links: bool,
+    force_parallel: bool,
+    for_reconciliation: bool,
+    roots: Vec<PathBuf>,
+    scan_control: SharedLibraryScanControl,
+) -> Result<LibraryScanStreamSummary, String> {
+    validate_scan_id(&scan_id)?;
+    let session = if for_reconciliation {
+        let folder = Path::new(&folder_path);
+        if !folder.is_absolute()
+            || folder
+                .components()
+                .any(|part| part == std::path::Component::ParentDir)
+        {
+            return Err(
+                "Library scan folder must be an absolute path without parent traversal".to_string(),
+            );
+        }
+        Some(scan_control.start_reconciliation(scan_id.clone())?)
+    } else {
+        scan_control
+            .import_cancelled
+            .store(false, Ordering::Relaxed);
+        None
+    };
+    let reconcile_id = session.as_ref().map(|(id, _)| id.clone());
+    let control = scan_control.clone();
+    let result = spawn_blocking(move || {
+        let cancelled = match &session {
+            Some((_, cancelled)) => cancelled.as_ref(),
+            None => &control.import_cancelled,
+        };
+        let traversal = collect_audio_files(
             &folder_path,
-            follow_links.unwrap_or(false),
+            follow_links,
             &roots,
-            true,
-            &scan_control,
-        )
+            force_parallel,
+            cancelled,
+        )?;
+        let summary = emit_scan_paths(
+            &app,
+            scan_id,
+            session.as_ref().map(|(id, _)| id.clone()),
+            &traversal,
+            cancelled,
+        )?;
+        if let Some((id, _)) = session {
+            control.complete_reconciliation(&id, traversal)?;
+        }
+        Ok(summary)
     })
     .await
-    .map_err(|e| e.to_string())??;
-    emit_scan_paths(&app, scan_id, paths)
+    .map_err(|e| e.to_string())
+    .and_then(|result| result);
+    if result.is_err() {
+        if let Some(id) = reconcile_id {
+            scan_control.finish_reconciliation(&id);
+        }
+    }
+    result
 }
 
 #[tauri::command]
-pub fn cancel_library_scan(scan_control: tauri::State<'_, SharedLibraryScanControl>) {
-    scan_control.store(true, Ordering::Relaxed);
+pub fn cancel_library_scan(
+    scan_id: Option<String>,
+    scan_control: tauri::State<'_, SharedLibraryScanControl>,
+) {
+    scan_control.cancel(scan_id.as_deref());
 }
 
 #[cfg(test)]
@@ -390,12 +599,16 @@ mod tests {
     fn scan_returns_supported_files_inside_library_roots() {
         let allowed_root = temp_dir("allowed");
         let track = allowed_root.join("track.mp3");
+        let opus = allowed_root.join("track.OPUS");
+        let wma = allowed_root.join("legacy.wma");
         let ignored = allowed_root.join("cover.jpg");
         fs::write(&track, b"not audio").expect("write track");
+        fs::write(&opus, b"not audio").expect("write Opus path");
+        fs::write(&wma, b"not audio").expect("write WMA path");
         fs::write(&ignored, b"not audio").expect("write ignored");
         let roots = vec![fs::canonicalize(&allowed_root).expect("canonical root")];
 
-        let files = collect_audio_files(
+        let mut files = collect_audio_files(
             &allowed_root.to_string_lossy(),
             false,
             &roots,
@@ -405,7 +618,15 @@ mod tests {
         .expect("scan allowed root")
         .paths;
 
-        assert_eq!(files, vec![track.to_string_lossy().replace('\\', "/")]);
+        files.sort();
+        assert_eq!(
+            files,
+            vec![
+                normalize_library_path(&opus),
+                normalize_library_path(&track)
+            ]
+        );
+        assert!(wma.exists());
 
         let _ = fs::remove_dir_all(allowed_root);
     }
@@ -428,5 +649,56 @@ mod tests {
         assert!(result.is_err());
         assert!(result.unwrap_err().contains("cancelled"));
         let _ = fs::remove_dir_all(allowed_root);
+    }
+
+    #[test]
+    fn completed_reconciliation_is_consumed_once() {
+        let control = LibraryScanControl::default();
+        let (id, _) = control.start_reconciliation("scan".into()).unwrap();
+        control
+            .complete_reconciliation(&id, CollectedAudioFiles::default())
+            .unwrap();
+
+        assert!(control.take_traversal(&id).is_ok());
+        assert!(control.take_traversal(&id).is_err());
+        assert_eq!(control.commit_reconciliation(&id, || 1).unwrap(), 1);
+        assert!(control.reconciliation.lock().is_none());
+    }
+
+    #[test]
+    fn cancelled_and_superseded_sessions_cannot_complete_or_commit() {
+        let control = LibraryScanControl::default();
+        let (old_id, old_cancelled) = control.start_reconciliation("old".into()).unwrap();
+        let (id, cancelled) = control.start_reconciliation("current".into()).unwrap();
+
+        assert!(old_cancelled.load(Ordering::Relaxed));
+        assert!(control
+            .complete_reconciliation(&old_id, CollectedAudioFiles::default())
+            .is_err());
+        control.cancel(Some("old"));
+        assert!(!cancelled.load(Ordering::Relaxed));
+
+        control
+            .complete_reconciliation(&id, CollectedAudioFiles::default())
+            .unwrap();
+        assert!(control.take_traversal(&id).is_ok());
+        control.cancel(Some("current"));
+        assert!(cancelled.load(Ordering::Relaxed));
+        assert!(control
+            .commit_reconciliation(&id, || panic!("cancelled transaction committed"))
+            .is_err());
+    }
+
+    #[test]
+    fn expired_reconciliation_releases_its_evidence_without_committing() {
+        let control = LibraryScanControl::default();
+        let (id, _) = control.start_reconciliation("scan".into()).unwrap();
+        control
+            .complete_reconciliation(&id, CollectedAudioFiles::default())
+            .unwrap();
+        control.reconciliation.lock().as_mut().unwrap().expires_at = Some(Instant::now());
+
+        assert!(control.take_traversal(&id).is_err());
+        assert!(control.reconciliation.lock().is_none());
     }
 }

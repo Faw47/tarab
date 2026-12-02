@@ -588,17 +588,6 @@
   box-shadow: none;
 }
 
-[data-theme="neobrutalism"] .neo-version-badge {
-  font-size: 12px;
-  font-weight: 600;
-  letter-spacing: 0.12em;
-  text-transform: uppercase;
-  color: #595959;
-  position: absolute;
-  right: 16px;
-  top: 20px;
-}
-
 [data-theme="neobrutalism"] .neo-cover-album {
   border-radius: 0 !important;
   border: 2px solid #000000 !important;

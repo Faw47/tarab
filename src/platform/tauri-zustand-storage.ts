@@ -3,9 +3,43 @@ import { fixedStoreGet, fixedStoreRemove, fixedStoreSet } from '../lib/tauri-com
 import { logger } from './logger';
 
 const DOMAIN = 'TauriZustandStorage';
+let pendingSettingsWrite = Promise.resolve();
+let settingsSaveFailed = false;
+const saveFailureListeners = new Set<(failed: boolean) => void>();
+
+export const waitForSettingsWrites = () => pendingSettingsWrite;
+
+export function subscribeToSettingsSaveFailure(listener: (failed: boolean) => void) {
+  saveFailureListeners.add(listener);
+  if (settingsSaveFailed) listener(true);
+  return () => {
+    saveFailureListeners.delete(listener);
+  };
+}
+
+function updateSettingsSaveFailure(failed: boolean) {
+  if (settingsSaveFailed === failed) return;
+  settingsSaveFailed = failed;
+  saveFailureListeners.forEach((listener) => listener(failed));
+}
+
+const queueSettingsWrite = (operation: string, write: () => Promise<void>) => {
+  const save = async () => {
+    try {
+      await write();
+      updateSettingsSaveFailure(false);
+    } catch (error) {
+      logger.error(DOMAIN, operation, error);
+      updateSettingsSaveFailure(true);
+    }
+  };
+  // Each write contains the whole settings snapshot, including the online-lyrics choice.
+  pendingSettingsWrite = pendingSettingsWrite.then(save, save);
+  return pendingSettingsWrite;
+};
 
 /**
- * Custom Zustand storage implementation that uses Tauri's persistent store plugin.
+ * Custom Zustand storage implementation that uses the native fixed store.
  * This ensures settings are persisted to a file in the app data directory
  * rather than relying on the browser's localStorage.
  */
@@ -19,18 +53,10 @@ export const createTauriZustandStorage = (_storePath: 'settings.json'): StateSto
       return null;
     }
   },
-  setItem: async (name: string, value: string): Promise<void> => {
-    try {
-      await fixedStoreSet('settings', name, JSON.parse(value));
-    } catch (err) {
-      logger.error(DOMAIN, `Failed to set item "${name}"`, err);
-    }
-  },
-  removeItem: async (name: string): Promise<void> => {
-    try {
-      await fixedStoreRemove('settings', name);
-    } catch (err) {
-      logger.error(DOMAIN, `Failed to remove item "${name}"`, err);
-    }
-  },
+  setItem: (name: string, value: string) =>
+    queueSettingsWrite(`Failed to set item "${name}"`, () =>
+      fixedStoreSet('settings', name, JSON.parse(value)),
+    ),
+  removeItem: (name: string) =>
+    queueSettingsWrite(`Failed to remove item "${name}"`, () => fixedStoreRemove('settings', name)),
 });

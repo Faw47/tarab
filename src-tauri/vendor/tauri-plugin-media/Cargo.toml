@@ -64,6 +64,9 @@ version = "0.9"
 [target.'cfg(target_os = "linux")'.dependencies.dbus-crossroads]
 version = "0.5"
 
+[target.'cfg(target_os = "linux")'.dependencies.tempfile]
+version = "3"
+
 [target.'cfg(target_os = "macos")'.dependencies.cocoa]
 version = "0.26"
 

@@ -3,7 +3,7 @@ use crate::file_ops::{ensure_existing_path_allowed, SharedLibraryRoots};
 use crate::library::SUPPORTED_EXTENSIONS;
 use notify::event::{CreateKind, ModifyKind, RemoveKind, RenameMode};
 use notify::{Config, Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{mpsc, Mutex};
 use std::thread::{self, JoinHandle};
@@ -132,9 +132,29 @@ impl WatcherTask {
     }
 }
 
-pub fn start_watcher<R: Runtime>(
+#[derive(Debug, PartialEq, Eq)]
+struct WatchedFolder {
+    configured: PathBuf,
+    canonical: PathBuf,
+}
+
+impl WatchedFolder {
+    fn event_path(&self, path: &Path) -> Option<PathBuf> {
+        let relative = path.strip_prefix(&self.canonical).ok()?;
+        Some(self.configured.join(relative))
+    }
+}
+
+fn configured_event_paths(watched: &[WatchedFolder], path: &Path) -> HashSet<PathBuf> {
+    watched
+        .iter()
+        .filter_map(|folder| folder.event_path(path))
+        .collect()
+}
+
+fn start_watcher<R: Runtime>(
     app_handle: AppHandle<R>,
-    paths: Vec<String>,
+    folders: Vec<WatchedFolder>,
 ) -> Result<WatcherTask, String> {
     let (event_tx, event_rx) = mpsc::channel();
     let (stop_tx, stop_rx) = mpsc::channel();
@@ -144,22 +164,24 @@ pub fn start_watcher<R: Runtime>(
 
     // One folder that cannot be watched (for example the Linux inotify watch limit) must not
     // stop watching the others.
-    let mut watched = 0;
+    let mut watched = Vec::new();
     let mut first_error = None;
-    for path in &paths {
-        let p = Path::new(path);
-        if !p.exists() {
+    for folder in folders {
+        if !folder.canonical.exists() {
             continue;
         }
-        match watcher.watch(p, RecursiveMode::Recursive) {
-            Ok(()) => watched += 1,
+        match watcher.watch(&folder.canonical, RecursiveMode::Recursive) {
+            Ok(()) => watched.push(folder),
             Err(error) => {
-                eprintln!("library watcher could not watch {}: {}", path, error);
+                eprintln!(
+                    "library watcher could not watch {}: {error}",
+                    folder.canonical.display()
+                );
                 first_error.get_or_insert_with(|| error.to_string());
             }
         }
     }
-    if watched == 0 {
+    if watched.is_empty() {
         if let Some(error) = first_error {
             return Err(error);
         }
@@ -188,11 +210,14 @@ pub fn start_watcher<R: Runtime>(
             }
 
             for (path, change) in debouncer.drain_ready(Instant::now()) {
-                let _ = app_handle.emit_to(
-                    MAIN_WINDOW_LABEL,
-                    change.event_name(),
-                    path.to_string_lossy().to_string(),
-                );
+                // Older overlapping grants can have tracks indexed under different spellings.
+                for path in configured_event_paths(&watched, &path) {
+                    let _ = app_handle.emit_to(
+                        MAIN_WINDOW_LABEL,
+                        change.event_name(),
+                        path.to_string_lossy().to_string(),
+                    );
+                }
             }
         }
     });
@@ -200,14 +225,22 @@ pub fn start_watcher<R: Runtime>(
     Ok(WatcherTask { stop_tx, handle })
 }
 
-fn validate_watch_paths(paths: Vec<String>, roots: &[PathBuf]) -> Result<Vec<String>, String> {
-    let mut allowed_paths = Vec::with_capacity(paths.len());
-    for path in paths {
-        let canonical =
-            ensure_existing_path_allowed(Path::new(&path), roots, "watch library folder")?;
-        allowed_paths.push(canonical.to_string_lossy().to_string());
-    }
-    Ok(allowed_paths)
+fn validate_watch_paths(
+    paths: Vec<String>,
+    roots: &[PathBuf],
+) -> Result<Vec<WatchedFolder>, String> {
+    paths
+        .into_iter()
+        .map(|path| {
+            let configured = PathBuf::from(path);
+            let canonical =
+                ensure_existing_path_allowed(&configured, roots, "watch library folder")?;
+            Ok(WatchedFolder {
+                configured,
+                canonical,
+            })
+        })
+        .collect()
 }
 
 /// Async so stopping the previous watcher (a thread join of up to 250 ms) and the recursive
@@ -263,7 +296,13 @@ mod tests {
         let allowed =
             validate_watch_paths(vec![allowed_root.to_string_lossy().to_string()], &roots)
                 .expect("allowed path");
-        assert_eq!(allowed, vec![roots[0].to_string_lossy().to_string()]);
+        assert_eq!(
+            allowed,
+            vec![WatchedFolder {
+                configured: allowed_root.clone(),
+                canonical: roots[0].clone()
+            }]
+        );
 
         let blocked =
             validate_watch_paths(vec![outside_root.to_string_lossy().to_string()], &roots);
@@ -271,6 +310,39 @@ mod tests {
 
         let _ = fs::remove_dir_all(allowed_root);
         let _ = fs::remove_dir_all(outside_root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reports_removals_using_the_configured_folder_spelling() {
+        let parent = temp_path("watch-alias");
+        let folder = parent.join("Music");
+        let alias = parent.join("My library");
+        fs::create_dir_all(&folder).unwrap();
+        std::os::unix::fs::symlink(&folder, &alias).unwrap();
+        let resolved = fs::canonicalize(&folder).unwrap();
+        let watched = validate_watch_paths(
+            vec![
+                alias.to_string_lossy().into_owned(),
+                folder.to_string_lossy().into_owned(),
+            ],
+            std::slice::from_ref(&resolved),
+        )
+        .unwrap();
+
+        let removed = resolved.join("Album/track.flac");
+        assert_eq!(
+            configured_event_paths(&watched, &removed),
+            HashSet::from([
+                alias.join("Album/track.flac"),
+                folder.join("Album/track.flac")
+            ]),
+        );
+        assert_eq!(
+            watched[0].event_path(&resolved.with_file_name("Music elsewhere")),
+            None
+        );
+        fs::remove_dir_all(parent).unwrap();
     }
 
     fn event(kind: EventKind, paths: &[&str]) -> Event {

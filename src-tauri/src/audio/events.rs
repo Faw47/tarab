@@ -50,7 +50,6 @@ pub(super) enum PlaybackTransition {
     CrossfadeStarted,
     CrossfadeCompleted,
     Ended,
-    DecodeFailed,
     DeviceSwitchFailed,
     SourceRenamed,
 }

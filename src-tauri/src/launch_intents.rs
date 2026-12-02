@@ -25,7 +25,7 @@ struct PendingFileIntent {
 pub struct FileIntentSummary {
     pub id: String,
     pub display_name: String,
-    pub folder_name: String,
+    pub folder_path: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -76,6 +76,9 @@ fn resolve_file_candidate(candidate: &Path) -> Result<Option<PathBuf>, String> {
     }
     let canonical = fs::canonicalize(candidate)
         .map_err(|error| format!("Failed to resolve launch file: {}", error))?;
+    if canonical.to_str().is_none() {
+        return Err("The launch file path cannot be represented as UTF-8.".to_string());
+    }
     Ok(is_supported_audio_file(&canonical).then_some(canonical))
 }
 
@@ -86,17 +89,15 @@ fn summarize(intent: &PendingFileIntent) -> FileIntentSummary {
         .and_then(|name| name.to_str())
         .unwrap_or("Audio file")
         .to_string();
-    let folder_name = intent
+    let folder_path = intent
         .path
         .parent()
-        .and_then(Path::file_name)
-        .and_then(|name| name.to_str())
-        .unwrap_or("Folder")
-        .to_string();
+        .map(|parent| parent.to_string_lossy().into_owned())
+        .unwrap_or_default();
     FileIntentSummary {
         id: intent.id.clone(),
         display_name,
-        folder_name,
+        folder_path,
     }
 }
 
@@ -123,16 +124,33 @@ pub fn queue_file_path(
     let summary = summarize(&intent);
     pending.insert(intent.id.clone(), intent);
     drop(pending);
-    let _ = app.emit(FILE_INTENT_EVENT, &summary);
+    // The main-only list command returns consent details. The event carries no path data.
+    let _ = app.emit(FILE_INTENT_EVENT, ());
     Ok(Some(summary))
 }
 
-pub fn queue_cli_arguments(app: &AppHandle, state: &SharedLaunchIntents, arguments: &[String]) {
-    for argument in arguments.iter().skip(1) {
-        if argument.contains("://") || argument.starts_with('-') {
-            continue;
+fn file_intent_argument(argument: &str) -> Option<PathBuf> {
+    if argument.starts_with('-') {
+        return None;
+    }
+    if argument.contains("://") {
+        // Freedesktop launchers can pass local files as file: URLs or as native path arguments.
+        let url = tauri::Url::parse(argument).ok()?;
+        if url.scheme() == "file" {
+            return url.to_file_path().ok();
         }
-        if let Err(error) = queue_file_path(app, state, Path::new(argument)) {
+        return None;
+    }
+    Some(PathBuf::from(argument))
+}
+
+pub fn queue_cli_arguments(app: &AppHandle, state: &SharedLaunchIntents, arguments: &[String]) {
+    for argument in arguments
+        .iter()
+        .skip(1)
+        .filter_map(|arg| file_intent_argument(arg))
+    {
+        if let Err(error) = queue_file_path(app, state, &argument) {
             eprintln!("Ignored file-open argument: {}", error);
         }
     }
@@ -213,6 +231,38 @@ mod tests {
     fn supported_audio_check_is_case_insensitive() {
         assert!(is_supported_audio_file(Path::new("Track.FLAC")));
         assert!(!is_supported_audio_file(Path::new("cover.png")));
+    }
+
+    #[test]
+    fn desktop_file_launch_accepts_a_path_or_file_url() {
+        #[cfg(windows)]
+        let path = PathBuf::from(r"C:\Music\My song.wav");
+        #[cfg(not(windows))]
+        let path = PathBuf::from("/music/My song.wav");
+        let url = tauri::Url::from_file_path(&path).unwrap();
+
+        assert_eq!(
+            file_intent_argument(path.to_str().unwrap()),
+            Some(path.clone())
+        );
+        assert_eq!(file_intent_argument(url.as_str()), Some(path));
+        assert_eq!(file_intent_argument("--minimized"), None);
+        assert_eq!(file_intent_argument("tarab://open/search?q=song"), None);
+    }
+
+    #[test]
+    fn intent_summary_serializes_the_full_parent_path() {
+        #[cfg(windows)]
+        let folder = r"C:\Users\listener\Music\Album";
+        #[cfg(not(windows))]
+        let folder = "/home/listener/Music/Album";
+        let intent = PendingFileIntent {
+            id: "file-intent".to_string(),
+            path: Path::new(folder).join("Track.flac"),
+        };
+
+        let summary = serde_json::to_value(summarize(&intent)).expect("serialize intent summary");
+        assert_eq!(summary["folderPath"], folder);
     }
 
     #[cfg(unix)]

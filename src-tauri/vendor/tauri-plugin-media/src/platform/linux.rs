@@ -1,6 +1,8 @@
 use crate::models::*;
 use std::error::Error as StdError;
+use std::io::Write;
 use std::sync::{Arc, Mutex};
+use tempfile::NamedTempFile;
 
 #[cfg(target_os = "linux")]
 use dbus::arg::RefArg;
@@ -20,6 +22,8 @@ pub struct LinuxMediaController {
     crossroads: Option<Arc<Mutex<Crossroads>>>,
     event_handler: Option<Box<dyn Fn(MediaControlEvent) + Send>>,
     metadata: Option<MediaMetadata>,
+    // MPRIS clients can open the URL for as long as this metadata is current.
+    artwork_file: Option<NamedTempFile>,
     playback_info: Option<PlaybackInfo>,
     app_id: String,
     app_name: String,
@@ -34,6 +38,7 @@ impl LinuxMediaController {
             crossroads: None,
             event_handler: None,
             metadata: None,
+            artwork_file: None,
             playback_info: None,
             app_id: String::new(),
             app_name: String::new(),
@@ -272,28 +277,17 @@ impl LinuxMediaController {
                 );
             }
 
-            // Handle artwork - MPRIS primarily uses URLs
-            if let Some(artwork_url) = &meta.artwork_url {
+            let artwork_url = meta.artwork_url.clone().or_else(|| {
+                let file = self.artwork_file.as_ref()?;
+                tauri::Url::from_file_path(file.path())
+                    .ok()
+                    .map(|url| url.to_string())
+            });
+            if let Some(artwork_url) = artwork_url {
                 metadata.insert(
                     "mpris:artUrl".to_string(),
-                    Variant(Box::new(artwork_url.clone()) as Box<dyn dbus::arg::RefArg>),
+                    Variant(Box::new(artwork_url) as Box<dyn dbus::arg::RefArg>),
                 );
-            } else if let Some(artwork_data) = &meta.artwork_data {
-                // For raw image data, we need to save it temporarily and provide a file:// URL
-                // This is a simplified approach - in production you might want to use a proper temp file
-                use std::fs;
-
-                let temp_dir = std::env::temp_dir();
-                let artwork_path = temp_dir.join(format!("mpris_artwork_{}.jpg", self.app_id));
-
-                // Decode base64 if needed (artwork_data is already Vec<u8>)
-                if let Ok(_) = fs::write(&artwork_path, artwork_data) {
-                    let file_url = format!("file://{}", artwork_path.display());
-                    metadata.insert(
-                        "mpris:artUrl".to_string(),
-                        Variant(Box::new(file_url) as Box<dyn dbus::arg::RefArg>),
-                    );
-                }
             }
         }
 
@@ -319,6 +313,19 @@ impl super::MediaController for LinuxMediaController {
     }
 
     fn set_metadata(&mut self, metadata: MediaMetadata) -> Result<(), Box<dyn StdError>> {
+        self.artwork_file = metadata
+            .artwork_data
+            .as_deref()
+            .filter(|_| metadata.artwork_url.is_none())
+            .and_then(|data| {
+                let mut file = tempfile::Builder::new()
+                    .prefix("mpris-artwork-")
+                    .suffix(".jpg")
+                    .tempfile()
+                    .ok()?;
+                file.write_all(data).ok()?;
+                Some(file)
+            });
         self.metadata = Some(metadata);
 
         #[cfg(target_os = "linux")]
@@ -407,6 +414,7 @@ impl super::MediaController for LinuxMediaController {
 
     fn clear_metadata(&mut self) -> Result<(), Box<dyn StdError>> {
         self.metadata = None;
+        self.artwork_file = None;
 
         #[cfg(target_os = "linux")]
         {
@@ -548,5 +556,85 @@ impl super::MediaController for LinuxMediaController {
 
     fn is_enabled(&self) -> Result<bool, Box<dyn StdError>> {
         Ok(self.connection.is_some())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::MediaController;
+    use super::{LinuxMediaController, MediaMetadata};
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::PathBuf;
+    use tauri::Url;
+
+    fn metadata_with_artwork(data: &[u8]) -> MediaMetadata {
+        MediaMetadata {
+            title: "Track".into(),
+            artist: None,
+            album: None,
+            album_artist: None,
+            duration: None,
+            artwork_url: None,
+            artwork_data: Some(data.to_vec()),
+        }
+    }
+
+    fn artwork_path(controller: &LinuxMediaController) -> PathBuf {
+        let metadata = controller.create_metadata_dict();
+        let url = metadata["mpris:artUrl"].0.as_str().unwrap();
+        Url::parse(url).unwrap().to_file_path().unwrap()
+    }
+
+    #[test]
+    fn artwork_file_lives_with_its_published_metadata() {
+        let mut first = LinuxMediaController::new();
+        let mut second = LinuxMediaController::new();
+        let app_id = format!("artwork-test-{}", std::process::id());
+        first.app_id = app_id.clone();
+        second.app_id = app_id;
+
+        first.set_metadata(metadata_with_artwork(b"first")).unwrap();
+        let first_path = artwork_path(&first);
+        second
+            .set_metadata(metadata_with_artwork(b"second"))
+            .unwrap();
+        let second_path = artwork_path(&second);
+
+        assert_ne!(first_path, second_path);
+        assert_eq!(artwork_path(&first), first_path);
+        assert_eq!(fs::read(&first_path).unwrap(), b"first");
+        assert_eq!(fs::read(&second_path).unwrap(), b"second");
+        assert_eq!(
+            fs::metadata(&first_path).unwrap().permissions().mode() & 0o077,
+            0
+        );
+
+        first.set_metadata(metadata_with_artwork(b"next")).unwrap();
+        let next_path = artwork_path(&first);
+        assert_ne!(first_path, next_path);
+        assert!(!first_path.exists());
+        assert_eq!(fs::read(&next_path).unwrap(), b"next");
+
+        first.clear_metadata().unwrap();
+        assert!(!next_path.exists());
+        assert!(first.create_metadata_dict().is_empty());
+        assert_eq!(fs::read(&second_path).unwrap(), b"second");
+
+        drop(second);
+        assert!(!second_path.exists());
+    }
+
+    #[test]
+    fn explicit_artwork_url_takes_precedence_over_raw_bytes() {
+        let mut controller = LinuxMediaController::new();
+        let mut metadata = metadata_with_artwork(b"raw");
+        let url = "https://example.com/cover.jpg";
+        metadata.artwork_url = Some(url.into());
+
+        controller.set_metadata(metadata).unwrap();
+
+        let properties = controller.create_metadata_dict();
+        assert_eq!(properties["mpris:artUrl"].0.as_str(), Some(url));
     }
 }

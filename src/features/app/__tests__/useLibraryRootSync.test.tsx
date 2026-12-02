@@ -1,5 +1,6 @@
-import { renderHook, waitFor } from '@testing-library/react';
+import { act, renderHook, waitFor } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { useSettingsStore } from '../../../store/settings-store';
 import type { Track } from '../../../types';
 import { useLibraryRootSync } from '../useLibraryRootSync';
 
@@ -148,5 +149,38 @@ describe('useLibraryRootSync', () => {
     );
 
     await waitFor(() => expect(setLibraryFolders).toHaveBeenCalledWith(['/music']));
+  });
+
+  it('waits for saved settings before replacing the cached library paths', async () => {
+    const setLibraryFolders = vi.fn();
+    const hydrated = vi.spyOn(useSettingsStore.persist, 'hasHydrated').mockReturnValue(false);
+    let notifyHydration: (() => void) | undefined;
+    const subscribe = vi
+      .spyOn(useSettingsStore.persist, 'onFinishHydration')
+      .mockImplementation((listener) => {
+        notifyHydration = () => listener(useSettingsStore.getState());
+        return () => undefined;
+      });
+
+    try {
+      renderHook(() =>
+        useLibraryRootSync({
+          libraryFolders: [],
+          libraryTracks: [],
+          prefetchCoverArt: vi.fn(),
+          setLibraryFolders,
+        }),
+      );
+      expect(listLibraryGrantsMock).not.toHaveBeenCalled();
+
+      act(() => {
+        hydrated.mockReturnValue(true);
+        notifyHydration?.();
+      });
+      await waitFor(() => expect(setLibraryFolders).toHaveBeenCalledWith(['/music']));
+    } finally {
+      hydrated.mockRestore();
+      subscribe.mockRestore();
+    }
   });
 });

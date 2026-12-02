@@ -1,5 +1,5 @@
 import { disable, enable, isEnabled } from '@tauri-apps/plugin-autostart';
-import { Eye, HardDrive, Layout, ListMusic, Monitor, Shuffle } from 'lucide-react';
+import { Eye, HardDrive, Layout, ListMusic, Monitor, Shuffle, Volume2 } from 'lucide-react';
 import { type KeyboardEvent, memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 
 import {
@@ -14,6 +14,7 @@ import { liquidGlassSettingsTextInputClassName } from '../../../lib/liquid-glass
 import { reportError } from '../../../lib/report-error';
 import { type AudioOutputDeviceInfo, listAudioOutputDevices } from '../../../lib/tauri-commands';
 import { cn } from '../../../lib/utils';
+import { usePlayerStore } from '../../../store/player-store';
 import { DEFAULT_SHORTCUTS, useSettingsStore } from '../../../store/settings-store';
 
 /* --- PLAYBACK ------------------------------------------------------------ */
@@ -31,6 +32,10 @@ export const PlaybackSettingsForm = memo(() => {
 
   const outputDevice = useSettingsStore((s) => s.outputDevice);
   const setOutputDevice = useSettingsStore((s) => s.setOutputDevice);
+  const playbackSpeed = usePlayerStore((s) => s.playbackSpeed);
+  const setPlaybackSpeed = usePlayerStore((s) => s.setPlaybackSpeed);
+  const boosterLevel = usePlayerStore((s) => s.boosterLevel);
+  const setBoosterLevel = usePlayerStore((s) => s.setBoosterLevel);
 
   const [devices, setDevices] = useState<AudioOutputDeviceInfo[]>([]);
   const [devicesError, setDevicesError] = useState<string | null>(null);
@@ -128,6 +133,39 @@ export const PlaybackSettingsForm = memo(() => {
           checked={smartShuffleEnabled}
           onChange={setSmartShuffleEnabled}
           description="Bias Shuffle All toward less-played tracks and titles not heard in 7+ days."
+        />
+      </SettingsSection>
+
+      <SettingsSection title="Sound" icon={<Volume2 size={16} />}>
+        <SettingsRow
+          label="Speed and pitch"
+          description="Slower playback lowers pitch. Faster playback raises pitch."
+          control={
+            <SettingsSlider
+              label="Speed and pitch"
+              min={0.5}
+              max={2}
+              step={0.05}
+              value={playbackSpeed}
+              valueLabel={`${playbackSpeed}×`}
+              onChange={setPlaybackSpeed}
+            />
+          }
+        />
+        <SettingsRow
+          label="Volume boost"
+          description="Amplify quiet tracks and soften loud peaks."
+          control={
+            <SettingsSlider
+              label="Volume boost"
+              min={1}
+              max={2}
+              step={0.05}
+              value={boosterLevel}
+              valueLabel={boosterLevel === 1 ? 'Off' : `+${Math.round((boosterLevel - 1) * 100)}%`}
+              onChange={setBoosterLevel}
+            />
+          }
         />
       </SettingsSection>
 

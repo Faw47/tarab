@@ -403,6 +403,7 @@ export const LibraryTracksList = memo(function LibraryTracksList({
 
       <VirtualizedList
         items={tracks}
+        containerProps={{ 'aria-label': 'Library tracks' }}
         itemHeight={isNeo ? 72 : LIST_ROW_HEIGHT}
         overscan={8}
         className="relative h-full overflow-y-auto overflow-x-hidden custom-scrollbar pt-2"

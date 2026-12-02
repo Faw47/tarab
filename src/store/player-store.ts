@@ -119,7 +119,7 @@ export const resolveActiveQueueIndex = (
   return indexedTrack ? queueIndex : -1;
 };
 
-const queueEntryKey = (track: Track): string => track._queueId ?? track.id;
+export const queueEntryKey = (track: Track): string => track._queueId ?? track.id;
 
 /** Keeps shuffle bookkeeping limited to entries that are still in the queue. */
 const pruneShuffleKeys = (keys: string[], queue: Track[]): string[] => {

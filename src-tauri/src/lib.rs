@@ -1,16 +1,19 @@
 mod audio;
 mod database;
 mod desktop_integration;
+mod desktop_quit;
 mod file_ops;
 mod fixed_store;
 mod image_cache;
 mod launch_intents;
 mod library;
 mod library_watcher;
+mod log_privacy;
 mod lyrics;
 #[cfg(target_os = "macos")]
 mod macos_menu;
 mod metadata;
+mod mini_player;
 mod parse_guard;
 mod playlist;
 mod session;
@@ -20,6 +23,7 @@ mod tageditor;
 mod taskbar;
 mod vibrancy;
 mod waveform;
+mod webview_navigation;
 
 use audio::{create_audio_manager, SharedAudioManager};
 use database::create_database;
@@ -165,6 +169,11 @@ fn cover_art_response(cache: &image_cache::ImageCache, uri: &http::Uri) -> http:
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    // Tauri's single-instance plugin forwards std::env::args(), which requires Unicode.
+    if std::env::args_os().any(|argument| argument.to_str().is_none()) {
+        eprintln!("The launch arguments must be representable as UTF-8.");
+        return;
+    }
     // The first running copy opens the library before Tauri starts: a setup error panics inside
     // the event loop (and aborts in release builds), so a failure there could never be shown. A
     // second copy skips this; the single-instance plugin hands it off during build.
@@ -224,8 +233,10 @@ pub fn run() {
             tauri_plugin_autostart::MacosLauncher::LaunchAgent,
             Some(vec!["--minimized"]),
         ))
+        .plugin(webview_navigation::init())
+        .plugin(mini_player::init())
         .plugin(tauri_plugin_window_state::Builder::default().build())
-        .plugin(tauri_plugin_log::Builder::default().build())
+        .plugin(log_privacy::plugin())
         .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_deep_link::init())
         .plugin(tauri_plugin_clipboard_manager::init())
@@ -289,7 +300,7 @@ pub fn run() {
         playlist::sync_playlist,
         playlist::remove_missing_from_playlist,
         playlist::reset_playlists_data,
-        playlist::get_playlists_data_path,
+        playlist::open_playlists_data_folder,
         // Tag editor commands
         tageditor::read_full_tags,
         tageditor::write_tags,
@@ -299,6 +310,7 @@ pub fn run() {
         database::db_get_all_tracks,
         database::db_get_tracks_by_ids,
         database::db_get_track_by_public_id,
+        database::db_create_track_playback_link,
         database::db_get_tracks_by_album_artist,
         database::db_get_tracks_by_artist,
         database::db_get_album_aggregates,
@@ -316,7 +328,6 @@ pub fn run() {
         database::get_smart_shuffle_queue,
         database::db_get_library_stats,
         database::db_delete_tracks,
-        database::db_rename_track_path,
         database::db_delete_tracks_by_folder,
         // Image cache commands
         image_cache::cache_generate_thumbnail,
@@ -362,7 +373,7 @@ pub fn run() {
         desktop_integration::desktop_close_mini_window,
         desktop_integration::desktop_toggle_mini_window,
         desktop_integration::desktop_focus_main_window,
-        desktop_integration::desktop_quit_application,
+        desktop_quit::desktop_quit_application,
         desktop_integration::desktop_should_start_minimized,
         desktop_integration::desktop_set_native_ui_state,
         desktop_integration::desktop_sync_media_session,
@@ -374,6 +385,7 @@ pub fn run() {
     ];
 
     let app = builder
+        .manage(desktop_quit::DesktopQuitState::default())
         .setup(move |app| {
             let setup_start = Instant::now();
             // Create audio manager with app handle for events
@@ -441,6 +453,8 @@ pub fn run() {
             if let Err(err) = desktop_integration::setup(app) {
                 eprintln!("Desktop integration setup failed: {}", err);
             }
+            #[cfg(target_os = "macos")]
+            desktop_quit::install_termination_handler(app.handle());
             eprintln!(
                 "[startup] desktop_integration_ms={:.1}",
                 desktop_start.elapsed().as_secs_f64() * 1000.0
@@ -467,10 +481,16 @@ pub fn run() {
             }
 
             if let tauri::WindowEvent::CloseRequested { api, .. } = event {
-                if desktop_integration::should_hide_main_window_on_close(window.app_handle()) {
-                    api.prevent_close();
-                    let _ = window.hide();
+                // Keep the main webview alive to write the session during an actual quit.
+                api.prevent_close();
+                let app = window.app_handle();
+                if desktop_integration::should_hide_main_window_on_close(app) {
+                    match window.hide() {
+                        Ok(()) => return,
+                        Err(error) => eprintln!("Could not hide the main window: {error}"),
+                    }
                 }
+                app.exit(0);
             }
         })
         .invoke_handler(move |invoke| {
@@ -488,16 +508,21 @@ pub fn run() {
         .build(tauri::generate_context!());
 
     match app {
-        Ok(app) => app.run(|_app_handle, _event| {
+        Ok(app) => app.run(|app_handle, event| match event {
+            tauri::RunEvent::ExitRequested { code, api, .. } => {
+                desktop_quit::on_exit_requested(app_handle, code, &api);
+            }
+            tauri::RunEvent::Exit if cfg!(windows) => {
+                desktop_quit::checkpoint_unacknowledged_exit(app_handle);
+            }
             #[cfg(target_os = "macos")]
-            if let tauri::RunEvent::Opened { urls } = _event {
-                if let Some(intents) =
-                    _app_handle.try_state::<launch_intents::SharedLaunchIntents>()
+            tauri::RunEvent::Opened { urls } => {
+                if let Some(intents) = app_handle.try_state::<launch_intents::SharedLaunchIntents>()
                 {
                     for url in urls {
                         if let Ok(path) = url.to_file_path() {
                             if let Err(error) =
-                                launch_intents::queue_file_path(_app_handle, intents.inner(), &path)
+                                launch_intents::queue_file_path(app_handle, intents.inner(), &path)
                             {
                                 eprintln!("Ignored macOS file-open request: {}", error);
                             }
@@ -505,6 +530,7 @@ pub fn run() {
                     }
                 }
             }
+            _ => {}
         }),
         Err(error) => startup_failure::report_build_failure(&error.to_string()),
     }
@@ -631,6 +657,36 @@ mod tests {
         assert!(result.unwrap_err().contains("too large"));
 
         let _ = fs::remove_dir_all(allowed_root);
+    }
+
+    #[test]
+    fn mini_window_control_permissions_are_scoped() {
+        use tauri::ipc::Origin;
+
+        let mut context: tauri::Context<tauri::Wry> = tauri::generate_context!();
+        let authority = context.runtime_authority_mut();
+        let allowed = |command, window, webview| {
+            authority
+                .resolve_access(command, window, webview, &Origin::Local)
+                .is_some()
+        };
+        let mini = desktop_integration::MINI_WINDOW_LABEL;
+        let main = desktop_integration::MAIN_WINDOW_LABEL;
+
+        assert!(!allowed("plugin:event|emit_to", mini, mini));
+        assert!(!allowed("plugin:event|emit", mini, mini));
+        assert!(allowed("plugin:event|emit_to", main, main));
+        assert!(allowed("plugin:event|listen", mini, mini));
+        assert!(allowed("plugin:event|unlisten", mini, mini));
+        assert!(allowed("plugin:window|start_dragging", mini, mini));
+        assert!(allowed("plugin:window|minimize", mini, mini));
+        assert!(allowed("plugin:mini-player|send_intent", mini, mini));
+        assert!(!allowed("plugin:mini-player|send_intent", main, main));
+        assert!(!allowed(
+            "plugin:mini-player|send_intent",
+            mini,
+            "other-webview"
+        ));
     }
 
     #[test]

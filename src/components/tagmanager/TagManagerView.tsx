@@ -1007,6 +1007,7 @@ export const TagManagerView = ({
                   <TagManagerTrackRow
                     track={track}
                     index={index}
+                    totalTracks={filteredTracks.length}
                     height={ROW_H}
                     isSelected={isSelected}
                     isFocused={isFocused}

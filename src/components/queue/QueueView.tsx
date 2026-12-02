@@ -1,25 +1,8 @@
-import {
-  closestCenter,
-  DndContext,
-  type DragEndEvent,
-  KeyboardSensor,
-  PointerSensor,
-  useSensor,
-  useSensors,
-} from '@dnd-kit/core';
-import {
-  SortableContext,
-  sortableKeyboardCoordinates,
-  useSortable,
-  verticalListSortingStrategy,
-} from '@dnd-kit/sortable';
-import { CSS } from '@dnd-kit/utilities';
 import { clsx } from 'clsx';
 import {
   ChevronDown,
   ChevronUp,
   Clock3,
-  GripVertical,
   ListMusic,
   Music2,
   Pause,
@@ -34,23 +17,22 @@ import { formatTime } from '../../lib/format-time';
 import { useRenderLog } from '../../lib/performance';
 import { startPlayback, toggleCurrentPlayback } from '../../lib/playback-actions';
 import { reportError } from '../../lib/report-error';
-import { resolveActiveQueueIndex, usePlayerStore } from '../../store/player-store';
+import { queueEntryKey, resolveActiveQueueIndex, usePlayerStore } from '../../store/player-store';
 import { useSettingsStore } from '../../store/settings-store';
 import type { Track } from '../../types';
 import { CoverArtImage } from '../shared/CoverArtImage';
-import { VirtualizedList } from '../shared/VirtualizedList';
 import { Button } from '../ui/button';
 import { NeoSectionHeader } from '../ui/NeoSectionHeader';
+import { UpcomingQueueList } from './UpcomingQueueList';
 
 interface QueueViewProps {
+  onBrowseLibrary: () => void;
   isLibraryLoading?: boolean;
   libraryError?: string | null;
   onRetryLoad?: () => void;
   onScrollChange?: (scrolled: boolean) => void;
 }
 
-const UPCOMING_ROW_HEIGHT = 72;
-const UPCOMING_VIRTUALIZE_THRESHOLD = 100;
 const HISTORY_PREVIEW_COUNT = 12;
 
 const summaryLabel = (queueLength: number, activeIndex: number) => {
@@ -64,30 +46,23 @@ export const QueueView = memo(
   ({
     isLibraryLoading = false,
     libraryError = null,
+    onBrowseLibrary,
     onRetryLoad,
     onScrollChange,
   }: QueueViewProps) => {
     useRenderLog('QueueView');
 
-    const {
-      queue,
-      queueIndex,
-      currentTrack,
-      isPlaying,
-      removeFromQueue,
-      clearQueue,
-      reorderQueue,
-    } = usePlayerStore(
-      useShallow((state) => ({
-        queue: state.queue,
-        queueIndex: state.queueIndex,
-        currentTrack: state.currentTrack,
-        isPlaying: state.isPlaying,
-        removeFromQueue: state.removeFromQueue,
-        clearQueue: state.clearQueue,
-        reorderQueue: state.reorderQueue,
-      })),
-    );
+    const { queue, queueIndex, currentTrack, isPlaying, removeFromQueue, clearQueue } =
+      usePlayerStore(
+        useShallow((state) => ({
+          queue: state.queue,
+          queueIndex: state.queueIndex,
+          currentTrack: state.currentTrack,
+          isPlaying: state.isPlaying,
+          removeFromQueue: state.removeFromQueue,
+          clearQueue: state.clearQueue,
+        })),
+      );
 
     // One click clears; the toast offers Undo instead of a confirmation dialog.
     const handleClearQueue = useCallback(() => {
@@ -135,21 +110,15 @@ export const QueueView = memo(
           ? queue[activeIndex]
           : currentTrack;
 
-    const upcomingTracks = activeIndex >= 0 ? queue.slice(activeIndex + 1) : queue;
+    const upcomingOffset = activeIndex + 1;
+    const upcomingTracks = useMemo(
+      () => (upcomingOffset > 0 ? queue.slice(upcomingOffset) : queue),
+      [queue, upcomingOffset],
+    );
     const playedTracks =
       activeIndex >= 0
         ? queue.slice(0, activeIndex + (currentTrack && !currentIsQueued ? 1 : 0))
         : [];
-
-    // Added KeyboardSensor for A11y drag & drop
-    const sensors = useSensors(
-      useSensor(PointerSensor, {
-        activationConstraint: { distance: 6 },
-      }),
-      useSensor(KeyboardSensor, {
-        coordinateGetter: sortableKeyboardCoordinates,
-      }),
-    );
 
     const totalDuration = useMemo(
       () => queue.reduce((sum, track) => sum + track.duration, 0),
@@ -187,32 +156,26 @@ export const QueueView = memo(
       }
     }, [nowPlayingTrack]);
 
-    const handleDragEnd = useCallback(
-      (event: DragEndEvent) => {
-        const { active, over } = event;
-        if (!over || active.id === over.id) return;
+    const handleReorderUpcoming = useCallback((sourceId: string, targetId: string) => {
+      const { queue, queueIndex, currentTrack, reorderQueue } = usePlayerStore.getState();
+      const offset = resolveActiveQueueIndex(queue, queueIndex, currentTrack) + 1;
+      const fromIndex = queue.findIndex(
+        (track, index) => index >= offset && queueEntryKey(track) === sourceId,
+      );
+      const toIndex = queue.findIndex(
+        (track, index) => index >= offset && queueEntryKey(track) === targetId,
+      );
+      if (fromIndex < 0 || toIndex < 0 || fromIndex === toIndex) return false;
 
-        const oldLocalIndex = upcomingTracks.findIndex(
-          (track) => (track._queueId || track.id) === active.id,
-        );
-        const newLocalIndex = upcomingTracks.findIndex(
-          (track) => (track._queueId || track.id) === over.id,
-        );
-        if (oldLocalIndex < 0 || newLocalIndex < 0) return;
+      reorderQueue(fromIndex, toIndex);
+      return true;
+    }, []);
 
-        const offset = activeIndex >= 0 ? activeIndex + 1 : 0;
-        reorderQueue(oldLocalIndex + offset, newLocalIndex + offset);
-      },
-      [activeIndex, reorderQueue, upcomingTracks],
-    );
+    const handlePlayUpcoming = (track: Track, index: number) => {
+      void handlePlayTrack(track, upcomingOffset + index);
+    };
 
-    const handleRemoveUpcoming = useCallback(
-      (localIndex: number) => {
-        const offset = activeIndex >= 0 ? activeIndex + 1 : 0;
-        removeFromQueue(localIndex + offset);
-      },
-      [activeIndex, removeFromQueue],
-    );
+    const handleRemoveUpcoming = (index: number) => removeFromQueue(upcomingOffset + index);
 
     const historyVisible = showFullHistory
       ? [...playedTracks].reverse()
@@ -292,30 +255,35 @@ export const QueueView = memo(
                   icon={Music2}
                 />
               </div>
-              <div className="mt-5 h-4 border-2 border-black bg-white p-[2px]">
-                {/* Brutalist striped progress bar */}
-                <div
-                  className="h-full bg-[var(--signal-play)] transition-[width] duration-[var(--motion-standard)] ease-out"
-                  style={{
-                    width: `${playedRatio * 100}%`,
-                    backgroundImage:
-                      'repeating-linear-gradient(45deg, transparent, transparent 10px, rgba(0,0,0,0.15) 10px, rgba(0,0,0,0.15) 20px)',
-                  }}
-                />
-              </div>
+              {queue.length > 0 && (
+                <div className="mt-5 h-4 border-2 border-black bg-white p-[2px]">
+                  <div
+                    className="h-full bg-[var(--signal-play)] transition-[width] duration-[var(--motion-standard)] ease-out"
+                    style={{
+                      width: `${playedRatio * 100}%`,
+                      backgroundImage:
+                        'repeating-linear-gradient(45deg, transparent, transparent 10px, rgba(0,0,0,0.15) 10px, rgba(0,0,0,0.15) 20px)',
+                    }}
+                  />
+                </div>
+              )}
             </header>
 
             {queue.length === 0 && (
-              <section
-                className="border-2 border-black bg-[var(--signal-active)] p-8 text-center shadow-[4px_4px_0_0_#000]"
-                role="status"
-              >
-                <p className="font-mono text-lg font-black uppercase tracking-tight text-black">
-                  NOTHING QUEUED
-                </p>
+              <section className="border-2 border-black bg-[var(--signal-active)] p-8 text-center shadow-[4px_4px_0_0_#000]">
+                <h3 className="font-mono text-lg font-black uppercase tracking-tight text-black">
+                  Your queue is empty
+                </h3>
                 <p className="mt-2 text-sm font-bold uppercase tracking-widest text-black/70">
-                  Drop a track to start
+                  Play a track from your library to start a queue.
                 </p>
+                <button
+                  type="button"
+                  onClick={onBrowseLibrary}
+                  className="mt-4 border-2 border-black bg-white px-4 py-2 text-sm font-bold text-black shadow-[4px_4px_0_0_#000]"
+                >
+                  Browse Library
+                </button>
               </section>
             )}
 
@@ -367,57 +335,13 @@ export const QueueView = memo(
                     {upcomingTracks.length} tracks
                   </p>
                 </div>
-                <DndContext
-                  sensors={sensors}
-                  collisionDetection={closestCenter}
-                  onDragEnd={handleDragEnd}
-                >
-                  <SortableContext
-                    items={upcomingTracks.map((track) => track._queueId || track.id)}
-                    strategy={verticalListSortingStrategy}
-                  >
-                    {upcomingTracks.length >= UPCOMING_VIRTUALIZE_THRESHOLD ? (
-                      <VirtualizedList
-                        items={upcomingTracks}
-                        itemHeight={UPCOMING_ROW_HEIGHT}
-                        overscan={8}
-                        className="custom-scrollbar h-[56vh] overflow-auto pr-3"
-                        getItemKey={(track) => track._queueId || track.id}
-                        renderItem={(track, localIndex) => (
-                          <SortableUpcomingRow
-                            key={track._queueId || track.id}
-                            track={track}
-                            position={localIndex + 1}
-                            isNeobrutalism
-                            onPlay={() => {
-                              const absoluteIndex =
-                                (activeIndex >= 0 ? activeIndex + 1 : 0) + localIndex;
-                              void handlePlayTrack(track, absoluteIndex);
-                            }}
-                            onRemove={() => handleRemoveUpcoming(localIndex)}
-                          />
-                        )}
-                      />
-                    ) : (
-                      <div className="custom-scrollbar max-h-[56vh] space-y-2 overflow-auto pr-3 pt-1">
-                        {upcomingTracks.map((track, localIndex) => (
-                          <SortableUpcomingRow
-                            key={track._queueId || track.id}
-                            track={track}
-                            position={localIndex + 1}
-                            isNeobrutalism
-                            onPlay={() => {
-                              const absoluteIndex =
-                                (activeIndex >= 0 ? activeIndex + 1 : 0) + localIndex;
-                              void handlePlayTrack(track, absoluteIndex);
-                            }}
-                            onRemove={() => handleRemoveUpcoming(localIndex)}
-                          />
-                        ))}
-                      </div>
-                    )}
-                  </SortableContext>
-                </DndContext>
+                <UpcomingQueueList
+                  tracks={upcomingTracks}
+                  onPlay={handlePlayUpcoming}
+                  onRemove={handleRemoveUpcoming}
+                  onReorder={handleReorderUpcoming}
+                  isNeobrutalism
+                />
               </section>
             )}
 
@@ -493,17 +417,19 @@ export const QueueView = memo(
               <SummaryChip label="Remaining" value={formatTime(upcomingDuration)} icon={Music2} />
             </div>
 
-            <div className="mt-6 h-1.5 overflow-hidden rounded-full bg-white/[0.08] shadow-[inset_0_1px_2px_rgba(0,0,0,0.4)]">
-              <div
-                className="h-full rounded-full transition-[width,background-color] duration-[var(--motion-standard)] ease-out"
-                style={{
-                  width: `${Math.max(2, playedRatio * 100)}%`,
-                  background:
-                    'linear-gradient(90deg, var(--hero-accent) 0%, color-mix(in srgb, var(--hero-accent) 60%, white 40%) 100%)',
-                  boxShadow: '0 0 12px var(--hero-glow)',
-                }}
-              />
-            </div>
+            {queue.length > 0 && (
+              <div className="mt-6 h-1.5 overflow-hidden rounded-full bg-white/[0.08] shadow-[inset_0_1px_2px_rgba(0,0,0,0.4)]">
+                <div
+                  className="h-full rounded-full transition-[width,background-color] duration-[var(--motion-standard)] ease-out"
+                  style={{
+                    width: `${Math.max(2, playedRatio * 100)}%`,
+                    background:
+                      'linear-gradient(90deg, var(--hero-accent) 0%, color-mix(in srgb, var(--hero-accent) 60%, white 40%) 100%)',
+                    boxShadow: '0 0 12px var(--hero-glow)',
+                  }}
+                />
+              </div>
+            )}
           </header>
 
           {queue.length === 0 ? (
@@ -513,8 +439,11 @@ export const QueueView = memo(
               </div>
               <h3 className="text-xl font-semibold text-white">Your queue is empty</h3>
               <p className="mt-2.5 max-w-sm text-sm font-medium text-white/60">
-                Start playback from your library, playlists, or album views to build a queue.
+                Play a track from your library to start a queue.
               </p>
+              <Button className="mt-4" onClick={onBrowseLibrary}>
+                Browse Library
+              </Button>
             </section>
           ) : (
             <section className="flex flex-col gap-6">
@@ -588,55 +517,12 @@ export const QueueView = memo(
                     </span>
                   </div>
 
-                  <DndContext
-                    sensors={sensors}
-                    collisionDetection={closestCenter}
-                    onDragEnd={handleDragEnd}
-                  >
-                    <SortableContext
-                      items={upcomingTracks.map((track) => track._queueId || track.id)}
-                      strategy={verticalListSortingStrategy}
-                    >
-                      {upcomingTracks.length >= UPCOMING_VIRTUALIZE_THRESHOLD ? (
-                        <VirtualizedList
-                          items={upcomingTracks}
-                          itemHeight={UPCOMING_ROW_HEIGHT}
-                          overscan={8}
-                          className="custom-scrollbar h-[50vh] overflow-auto pr-3"
-                          getItemKey={(track) => track._queueId || track.id}
-                          renderItem={(track, localIndex) => (
-                            <SortableUpcomingRow
-                              key={track._queueId || track.id}
-                              track={track}
-                              position={localIndex + 1}
-                              onPlay={() => {
-                                const absoluteIndex =
-                                  (activeIndex >= 0 ? activeIndex + 1 : 0) + localIndex;
-                                void handlePlayTrack(track, absoluteIndex);
-                              }}
-                              onRemove={() => handleRemoveUpcoming(localIndex)}
-                            />
-                          )}
-                        />
-                      ) : (
-                        <div className="custom-scrollbar max-h-[50vh] space-y-1.5 overflow-auto pr-3">
-                          {upcomingTracks.map((track, localIndex) => (
-                            <SortableUpcomingRow
-                              key={track._queueId || track.id}
-                              track={track}
-                              position={localIndex + 1}
-                              onPlay={() => {
-                                const absoluteIndex =
-                                  (activeIndex >= 0 ? activeIndex + 1 : 0) + localIndex;
-                                void handlePlayTrack(track, absoluteIndex);
-                              }}
-                              onRemove={() => handleRemoveUpcoming(localIndex)}
-                            />
-                          ))}
-                        </div>
-                      )}
-                    </SortableContext>
-                  </DndContext>
+                  <UpcomingQueueList
+                    tracks={upcomingTracks}
+                    onPlay={handlePlayUpcoming}
+                    onRemove={handleRemoveUpcoming}
+                    onReorder={handleReorderUpcoming}
+                  />
                 </div>
               ) : (
                 <div className="rounded-[22px] border border-white/[0.04] bg-white/[0.015] px-5 py-8 text-center text-sm font-medium text-white/60 backdrop-blur-md">
@@ -755,188 +641,6 @@ const NeoSummaryBox = memo(({ label, value, icon: Icon }: NeoSummaryBoxProps) =>
   </div>
 ));
 NeoSummaryBox.displayName = 'NeoSummaryBox';
-
-interface QueueRowBaseProps {
-  track: Track;
-  position: number;
-  onPlay: () => void;
-  onRemove: () => void;
-  dragHandle?: React.HTMLAttributes<HTMLButtonElement>;
-  isDragging?: boolean;
-  isNeobrutalism?: boolean;
-}
-
-const QueueRowBase = memo(
-  ({
-    track,
-    position,
-    onPlay,
-    onRemove,
-    dragHandle,
-    isDragging = false,
-    isNeobrutalism = false,
-  }: QueueRowBaseProps) => (
-    <article
-      className={clsx(
-        'group relative flex h-[72px] items-center gap-4 px-4 transition-[color,background-color,border-color,opacity,box-shadow,transform,width,height,left,right,top,bottom] duration-[var(--motion-standard)]',
-        isNeobrutalism
-          ? [
-              'border-2 border-black bg-white',
-              isDragging
-                ? 'shadow-[8px_8px_0_0_#000] z-10'
-                : 'shadow-[4px_4px_0_0_#000] hover:-translate-x-[2px] hover:-translate-y-[2px] hover:shadow-[6px_6px_0_0_#000] hover:bg-[var(--neo-panel)]',
-            ]
-          : [
-              'rounded-[16px] border border-transparent bg-transparent',
-              'hover:border-white/[0.08] hover:bg-white/[0.03]',
-              isDragging &&
-                'border-white/[0.15] bg-white/[0.06] shadow-[0_8px_30px_rgba(0,0,0,0.3)] z-10',
-            ],
-      )}
-    >
-      <button
-        type="button"
-        className={clsx(
-          'flex h-8 w-8 shrink-0 cursor-grab items-center justify-center active:cursor-grabbing',
-          isNeobrutalism
-            ? 'border-2 border-black bg-[var(--neo-panel)] text-black shadow-[2px_2px_0_0_#000]'
-            : 'rounded-full text-white/40 transition-colors hover:bg-white/[0.12] group-hover:text-white/80 focus-visible:text-white/80',
-        )}
-        aria-label={`Drag track ${position}. Press Space to lift, Arrow keys to move, and Space to drop.`}
-        aria-roledescription="sortable"
-        {...dragHandle}
-      >
-        <GripVertical className="h-4 w-4" strokeWidth={isNeobrutalism ? 2.5 : 2} />
-      </button>
-
-      <p
-        className={clsx(
-          'w-6 shrink-0 text-center text-[13px] tabular-nums',
-          isNeobrutalism
-            ? 'font-mono font-black text-black'
-            : 'font-semibold text-white/50 group-hover:text-white/90 transition-colors',
-        )}
-      >
-        {position}
-      </p>
-
-      <button onClick={onPlay} className="relative shrink-0" aria-label={`Play ${track.title}`}>
-        <CoverArtImage
-          track={track}
-          variant={isNeobrutalism ? 'album' : undefined}
-          className="h-12 w-12 shadow-md"
-          imgClassName="h-full w-full object-cover transition-transform group-hover:scale-105"
-          roundedClassName={isNeobrutalism ? '' : 'rounded-[10px]'}
-          iconClassName="h-5 w-5"
-          alt={track.album}
-        />
-        <span
-          className={clsx(
-            'pointer-events-none absolute inset-0 flex items-center justify-center opacity-0 transition-[color,background-color,border-color,opacity,box-shadow,transform,width,height,left,right,top,bottom] duration-[var(--motion-standard)] group-hover:opacity-100',
-            isNeobrutalism ? 'bg-black/40' : 'rounded-[10px] bg-black/40 backdrop-blur-[2px]',
-          )}
-        >
-          <Play className="ml-0.5 h-4 w-4 fill-current text-white drop-shadow-md" />
-        </span>
-      </button>
-
-      <div className="min-w-0 flex-1">
-        <p
-          className={clsx(
-            'truncate text-[15px]',
-            isNeobrutalism
-              ? 'font-black uppercase tracking-tight text-black'
-              : 'font-semibold text-white/90',
-          )}
-        >
-          {track.title}
-        </p>
-        <p
-          className={clsx(
-            'truncate text-[13px] mt-0.5',
-            isNeobrutalism
-              ? 'font-bold uppercase tracking-[0.06em] text-[#595959]'
-              : 'font-medium text-white/60',
-          )}
-        >
-          {track.artist} • {track.album}
-        </p>
-      </div>
-
-      <span
-        className={clsx(
-          'shrink-0 text-[13px] tabular-nums mr-2',
-          isNeobrutalism
-            ? 'font-mono font-black text-black/60'
-            : 'font-medium text-white/50 group-hover:text-white/70 transition-colors',
-        )}
-      >
-        {formatTime(track.duration)}
-      </span>
-
-      <div
-        className={clsx(
-          'flex items-center gap-2',
-          isNeobrutalism
-            ? 'opacity-100'
-            : 'opacity-0 transition-opacity duration-[var(--motion-standard)] group-hover:opacity-100 focus-within:opacity-100',
-        )}
-      >
-        <button
-          type="button"
-          onClick={onRemove}
-          className={clsx(
-            'flex h-9 w-9 items-center justify-center transition-[color,background-color,border-color,opacity,box-shadow,transform,width,height,left,right,top,bottom]',
-            isNeobrutalism
-              ? 'border-2 border-black bg-white text-black shadow-[2px_2px_0_0_#000] hover:bg-[var(--signal-danger)] hover:text-white active:translate-x-[2px] active:translate-y-[2px] active:shadow-none'
-              : 'rounded-full bg-white/[0.06] hover:bg-red-500/30 hover:text-red-200 text-white/60',
-          )}
-          aria-label="Remove from queue"
-        >
-          <X className="h-4 w-4" />
-        </button>
-      </div>
-    </article>
-  ),
-);
-QueueRowBase.displayName = 'QueueRowBase';
-
-interface SortableUpcomingRowProps {
-  track: Track;
-  position: number;
-  onPlay: () => void;
-  onRemove: () => void;
-  isNeobrutalism?: boolean;
-}
-
-const SortableUpcomingRow = memo(
-  ({ track, position, onPlay, onRemove, isNeobrutalism = false }: SortableUpcomingRowProps) => {
-    const { setNodeRef, attributes, listeners, transform, transition, isDragging } = useSortable({
-      id: track._queueId || track.id,
-    });
-
-    const style = {
-      transform: CSS.Transform.toString(transform),
-      transition,
-      zIndex: isDragging ? 3 : undefined,
-    };
-
-    return (
-      <div ref={setNodeRef} style={style}>
-        <QueueRowBase
-          track={track}
-          position={position}
-          onPlay={onPlay}
-          onRemove={onRemove}
-          dragHandle={{ ...attributes, ...listeners }}
-          isDragging={isDragging}
-          isNeobrutalism={isNeobrutalism}
-        />
-      </div>
-    );
-  },
-);
-SortableUpcomingRow.displayName = 'SortableUpcomingRow';
 
 interface HistoryRowProps {
   track: Track;

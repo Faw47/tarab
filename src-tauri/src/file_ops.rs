@@ -2,7 +2,7 @@ use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
 use std::ffi::OsString;
 use std::fs;
-use std::io::Write;
+use std::io::{self, Read, Seek, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use tauri::async_runtime::spawn_blocking;
@@ -12,6 +12,11 @@ use tauri_plugin_dialog::DialogExt;
 use crate::audio::SharedAudioManager;
 use crate::database::{DbTrack, SharedDatabase};
 use crate::tageditor::FileMutationResult;
+
+#[cfg(windows)]
+mod windows_fs;
+#[cfg(windows)]
+use windows_fs::{remove_file as remove_resolved_file, rename_without_replacing};
 
 const LIBRARY_GRANTS_VERSION: u8 = 1;
 const LIBRARY_GRANTS_FILE: &str = "library-grants.json";
@@ -81,6 +86,10 @@ pub struct LibraryRootsState {
 }
 
 impl LibraryRootsState {
+    pub(crate) fn grant_paths(&self) -> impl Iterator<Item = &str> {
+        self.grants.iter().map(|grant| grant.path.as_str())
+    }
+
     fn set_grants(&mut self, grants: Vec<LibraryGrantRecord>, roots: Vec<PathBuf>) {
         self.grants = grants;
         self.roots = roots;
@@ -129,7 +138,7 @@ fn recoverable_trash_path(app: &AppHandle) -> Result<PathBuf, String> {
     let trash_dir = app_dir.join(RECOVERABLE_TRASH_DIR);
     fs::create_dir_all(&trash_dir)
         .map_err(|e| format!("Failed to create recoverable Trash directory: {e}"))?;
-    Ok(trash_dir)
+    canonicalize_existing_path(&trash_dir)
 }
 
 fn valid_undo_token(token: &str) -> bool {
@@ -142,11 +151,14 @@ fn write_trash_record(path: &Path, record: &TrashRecord) -> Result<(), String> {
     if bytes.len() as u64 > MAX_TRASH_RECORD_BYTES {
         return Err("Trash record exceeds the allowed size".to_string());
     }
-    let mut file = fs::OpenOptions::new()
+    #[cfg(windows)]
+    let create = windows_fs::create_record(path);
+    #[cfg(not(windows))]
+    let create = fs::OpenOptions::new()
         .write(true)
         .create_new(true)
-        .open(path)
-        .map_err(|e| format!("Failed to create Trash record: {e}"))?;
+        .open(path);
+    let mut file = create.map_err(|e| format!("Failed to create Trash record: {e}"))?;
     file.write_all(&bytes)
         .map_err(|e| format!("Failed to write Trash record: {e}"))?;
     file.sync_all()
@@ -154,13 +166,23 @@ fn write_trash_record(path: &Path, record: &TrashRecord) -> Result<(), String> {
 }
 
 fn read_trash_record(path: &Path) -> Result<TrashRecord, String> {
-    let metadata =
-        fs::metadata(path).map_err(|e| format!("Failed to inspect Trash record: {e}"))?;
-    if !metadata.is_file() || metadata.len() > MAX_TRASH_RECORD_BYTES {
+    let file = open_resolved_file(path).map_err(|e| format!("Failed to open Trash record: {e}"))?;
+    let mut bytes = Vec::new();
+    file.take(MAX_TRASH_RECORD_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("Failed to read Trash record: {e}"))?;
+    if bytes.len() as u64 > MAX_TRASH_RECORD_BYTES {
         return Err("Trash record is invalid".to_string());
     }
-    let bytes = fs::read(path).map_err(|e| format!("Failed to read Trash record: {e}"))?;
     serde_json::from_slice(&bytes).map_err(|e| format!("Failed to decode Trash record: {e}"))
+}
+
+fn discard_trash_entry(entry_dir: &Path) {
+    let _ = remove_resolved_file(&entry_dir.join(TRASH_RECORD_FILE));
+    #[cfg(windows)]
+    let _ = windows_fs::remove_empty_directory(entry_dir);
+    #[cfg(not(windows))]
+    let _ = fs::remove_dir(entry_dir);
 }
 
 fn write_grants_atomic(path: &Path, grant_file: &LibraryGrantFile) -> Result<(), String> {
@@ -206,69 +228,362 @@ fn write_grants_atomic(path: &Path, grant_file: &LibraryGrantFile) -> Result<(),
 /// temporary name in the target folder, synced, checked by length, renamed into place, and only
 /// then removed from its source.
 pub(crate) fn move_path(from: &Path, to: &Path) -> std::io::Result<()> {
-    move_path_with(from, to, |from, to| fs::rename(from, to))
+    move_path_with(from, to, rename_without_replacing, remove_copied_source)
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn rename_without_replacing(from: &Path, to: &Path) -> std::io::Result<()> {
+    let (from_parent, from_name) = resolved_parent_and_name(from)?;
+    let (to_parent, to_name) = resolved_parent_and_name(to)?;
+    rename_noreplace_at(&from_parent, from_name, &to_parent, to_name)
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn rename_noreplace_at(
+    from_parent: &std::os::fd::OwnedFd,
+    from_name: &std::ffi::OsStr,
+    to_parent: &std::os::fd::OwnedFd,
+    to_name: &std::ffi::OsStr,
+) -> io::Result<()> {
+    use rustix::fs::{renameat_with, RenameFlags};
+    use rustix::io::Errno;
+    match renameat_with(
+        from_parent,
+        from_name,
+        to_parent,
+        to_name,
+        RenameFlags::NOREPLACE,
+    ) {
+        // NFS and some FUSE drivers reject rename flags. A new link still fails if occupied.
+        Err(error)
+            if [Errno::INVAL, Errno::NOSYS, Errno::NOTSUP, Errno::OPNOTSUPP].contains(&error) =>
+        {
+            link_then_remove(from_parent, from_name, to_parent, to_name)
+        }
+        result => result.map_err(Into::into),
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn link_then_remove(
+    from_parent: &std::os::fd::OwnedFd,
+    from_name: &std::ffi::OsStr,
+    to_parent: &std::os::fd::OwnedFd,
+    to_name: &std::ffi::OsStr,
+) -> io::Result<()> {
+    use rustix::fs::{linkat, statat, unlinkat, AtFlags, FileType};
+    let flags = AtFlags::SYMLINK_NOFOLLOW;
+    let source = statat(from_parent, from_name, flags)?;
+    if FileType::from_raw_mode(source.st_mode) != FileType::RegularFile {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Expected a regular file",
+        ));
+    }
+    linkat(from_parent, from_name, to_parent, to_name, AtFlags::empty())?;
+    let matches =
+        |entry: rustix::fs::Stat| entry.st_ino == source.st_ino && entry.st_dev == source.st_dev;
+    if statat(from_parent, from_name, flags).is_ok_and(matches)
+        && statat(to_parent, to_name, flags).is_ok_and(matches)
+    {
+        return unlinkat(from_parent, from_name, AtFlags::empty()).map_err(|error| {
+            io::Error::other(format!(
+                "The destination was saved but the source could not be removed: {error}"
+            ))
+        });
+    }
+    Err(io::Error::other(
+        "The source changed during the move. The destination copy was preserved.",
+    ))
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn resolved_parent_and_name(path: &Path) -> io::Result<(std::os::fd::OwnedFd, &std::ffi::OsStr)> {
+    let invalid_path =
+        || io::Error::new(io::ErrorKind::InvalidInput, "Expected a resolved file path");
+    let name = path.file_name().ok_or_else(invalid_path)?;
+    let parent = path.parent().ok_or_else(invalid_path)?;
+    Ok((open_resolved_directory(parent, false)?, name))
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn open_resolved_directory(path: &Path, create: bool) -> io::Result<std::os::fd::OwnedFd> {
+    use rustix::fs::{open, openat, Mode, OFlags};
+    let invalid_path =
+        || io::Error::new(io::ErrorKind::InvalidInput, "Expected a resolved file path");
+    let mut parts = path.components();
+    if parts.next() != Some(Component::RootDir) {
+        return Err(invalid_path());
+    }
+    #[cfg(target_os = "linux")]
+    let access = OFlags::PATH;
+    #[cfg(target_os = "macos")]
+    let access = OFlags::from_bits_retain(libc::O_SEARCH as _);
+    let flags = access | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let mut directory = open("/", flags, Mode::empty())?;
+    for part in parts {
+        let Component::Normal(part) = part else {
+            return Err(invalid_path());
+        };
+        directory = match openat(&directory, part, flags, Mode::empty()) {
+            Err(rustix::io::Errno::NOENT) if create => {
+                match rustix::fs::mkdirat(&directory, part, Mode::from_bits_truncate(0o777)) {
+                    Ok(()) | Err(rustix::io::Errno::EXIST) => {}
+                    Err(error) => return Err(error.into()),
+                }
+                openat(&directory, part, flags, Mode::empty())?
+            }
+            result => result?,
+        };
+    }
+    Ok(directory)
+}
+
+/// Opens the exact resolved path and returns a regular-file handle for subsequent reads.
+pub(crate) fn open_resolved_file(path: &Path) -> io::Result<fs::File> {
+    require_regular_file(open_resolved_file_handle(path)?)
+}
+
+fn require_regular_file(file: fs::File) -> io::Result<fs::File> {
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Expected a regular file",
+        ));
+    }
+    Ok(file)
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn open_resolved_file_handle(path: &Path) -> io::Result<fs::File> {
+    let (parent, name) = resolved_parent_and_name(path)?;
+    open_readable_file_at(&parent, name)
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn open_readable_file_at(
+    parent: &std::os::fd::OwnedFd,
+    name: &std::ffi::OsStr,
+) -> io::Result<fs::File> {
+    use rustix::fs::{openat, Mode, OFlags};
+    let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK;
+    Ok(openat(parent, name, flags, Mode::empty())?.into())
+}
+
+#[cfg(windows)]
+fn open_resolved_file_handle(path: &Path) -> io::Result<fs::File> {
+    let (directory, name) = windows_fs::Directory::for_file(path)?;
+    directory.read(name)
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+fn open_resolved_file_handle(path: &Path) -> io::Result<fs::File> {
+    fs::File::open(path)
+}
+
+struct StagedLocation {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    directory: std::os::fd::OwnedFd,
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    name: String,
+    #[cfg(windows)]
+    directory: windows_fs::Directory,
+    #[cfg(windows)]
+    staged: fs::File,
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+    path: PathBuf,
+}
+
+impl StagedLocation {
+    fn create(target: &Path) -> io::Result<(Self, fs::File)> {
+        let name = format!(".tarab-{:016x}.tmp", rand::random::<u64>());
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        {
+            use rustix::fs::{openat, Mode, OFlags};
+            let (directory, _) = resolved_parent_and_name(target)?;
+            let flags = OFlags::RDWR | OFlags::CREATE | OFlags::EXCL | OFlags::CLOEXEC;
+            let file = openat(
+                &directory,
+                name.as_str(),
+                flags,
+                Mode::from_bits_truncate(0o666),
+            )?;
+            Ok((Self { directory, name }, file.into()))
+        }
+        #[cfg(windows)]
+        {
+            let (directory, _) = windows_fs::Directory::for_file(target)?;
+            let staged = directory.create_staged_file(name.as_ref())?;
+            let file = staged.try_clone().inspect_err(|_| {
+                let _ = windows_fs::mark_for_removal(&staged);
+            })?;
+            Ok((Self { directory, staged }, file))
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+        {
+            let path = target.with_file_name(name);
+            let file = fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create_new(true)
+                .open(&path)?;
+            Ok((Self { path }, file))
+        }
+    }
+
+    fn open_original(&self, target: &Path) -> io::Result<fs::File> {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        {
+            let name = target
+                .file_name()
+                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "Target has no name"))?;
+            require_regular_file(open_readable_file_at(&self.directory, name)?)
+        }
+        #[cfg(windows)]
+        {
+            let name = target
+                .file_name()
+                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "Target has no name"))?;
+            self.directory.read(name)
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+        open_resolved_file(target)
+    }
+
+    fn publish(&self, target: &Path, replace: bool) -> io::Result<()> {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        {
+            use rustix::fs::{openat, renameat, Mode, OFlags};
+            let name = target
+                .file_name()
+                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "Target has no name"))?;
+            if replace {
+                renameat(&self.directory, self.name.as_str(), &self.directory, name)?;
+            } else {
+                rename_noreplace_at(&self.directory, self.name.as_ref(), &self.directory, name)?;
+            }
+            let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC;
+            if let Ok(directory) = openat(&self.directory, ".", flags, Mode::empty()) {
+                let _ = rustix::fs::fsync(&directory);
+            }
+            Ok(())
+        }
+        #[cfg(windows)]
+        {
+            let name = target
+                .file_name()
+                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "Target has no name"))?;
+            self.directory.rename_from(&self.staged, name, replace)
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+        {
+            if replace {
+                fs::rename(&self.path, target)
+            } else {
+                rename_without_replacing(&self.path, target)
+            }
+        }
+    }
+
+    fn discard(&self) {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        let _ = rustix::fs::unlinkat(
+            &self.directory,
+            self.name.as_str(),
+            rustix::fs::AtFlags::empty(),
+        );
+        #[cfg(windows)]
+        let _ = windows_fs::mark_for_removal(&self.staged);
+        #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+        let _ = remove_resolved_file(&self.path);
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+fn rename_without_replacing(from: &Path, to: &Path) -> std::io::Result<()> {
+    fs::hard_link(from, to)?;
+    if let Err(error) = fs::remove_file(from) {
+        let _ = fs::remove_file(to);
+        return Err(error);
+    }
+    Ok(())
 }
 
 fn move_path_with(
     from: &Path,
     to: &Path,
     rename: impl Fn(&Path, &Path) -> std::io::Result<()>,
+    remove_source: impl FnOnce(&Path, fs::File) -> io::Result<()>,
 ) -> std::io::Result<()> {
     match rename(from, to) {
         Err(error) if error.kind() == std::io::ErrorKind::CrossesDevices => {}
         result => return result,
     }
-    let parent = to.parent().ok_or_else(|| {
-        std::io::Error::new(std::io::ErrorKind::InvalidInput, "Target has no parent")
-    })?;
-    let staged = parent.join(format!(".tarab-{:016x}.tmp", rand::random::<u64>()));
-    let source_permissions = fs::metadata(from)?.permissions();
+    #[cfg(windows)]
+    let (mut source, _source_parent) = windows_fs::open_move_source(from)?;
+    #[cfg(not(windows))]
+    let mut source = open_resolved_file(from)?;
+    let original_metadata = source.metadata()?;
     // The copy is written through a handle created writable, so a read-only source (common for
     // ripped music) can still be synced and cleaned up; its permissions are applied at the end.
+    let (staged, mut staged_file) = StagedLocation::create(to)?;
     let copied = (|| {
-        let mut source = fs::File::open(from)?;
-        let mut staged_file = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&staged)?;
         let length = std::io::copy(&mut source, &mut staged_file)?;
+        staged_file.set_permissions(original_metadata.permissions())?;
         staged_file.sync_all()?;
-        if length != source.metadata()?.len() {
-            return Err(std::io::Error::other("The copied file is incomplete"));
+        let current_metadata = source.metadata()?;
+        if length != original_metadata.len()
+            || length != current_metadata.len()
+            || original_metadata.modified().ok() != current_metadata.modified().ok()
+        {
+            return Err(io::Error::other("The source changed during the copy"));
         }
-        fs::rename(&staged, to)
+        drop(staged_file);
+        staged.publish(to, false)
     })();
     if let Err(error) = copied {
-        let _ = fs::remove_file(&staged);
+        staged.discard();
         return Err(error);
     }
-    if let Err(error) = remove_file_even_if_read_only(from) {
-        // Keep exactly one copy: undo the move rather than leave a duplicate.
-        let _ = fs::remove_file(to);
-        return Err(error);
-    }
-    let _ = fs::set_permissions(to, source_permissions);
-    Ok(())
+    remove_source(from, source).map_err(|error| {
+        io::Error::other(format!(
+            "The destination was saved but the source could not be removed: {error}"
+        ))
+    })
 }
 
-/// Windows refuses to delete a file with the read-only attribute; Unix needs only a writable
-/// folder.
-fn remove_file_even_if_read_only(path: &Path) -> std::io::Result<()> {
-    match fs::remove_file(path) {
-        // Only Windows: on Unix the file mode does not affect deletion, and clearing it would just
-        // leave the file writable by everyone.
-        Err(error) if cfg!(windows) && error.kind() == std::io::ErrorKind::PermissionDenied => {
-            let mut permissions = fs::metadata(path)?.permissions();
-            if !permissions.readonly() {
-                return Err(error);
-            }
-            #[allow(clippy::permissions_set_readonly_false)]
-            permissions.set_readonly(false);
-            fs::set_permissions(path, permissions)?;
-            fs::remove_file(path)
-        }
-        result => result,
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn remove_copied_source(path: &Path, original: fs::File) -> io::Result<()> {
+    use rustix::fs::{fstat, statat, unlinkat, AtFlags};
+    let expected = fstat(&original)?;
+    let (parent, name) = resolved_parent_and_name(path)?;
+    let current = statat(&parent, name, AtFlags::SYMLINK_NOFOLLOW)?;
+    if current.st_dev != expected.st_dev || current.st_ino != expected.st_ino {
+        return Err(io::Error::other("The source file changed"));
     }
+    unlinkat(&parent, name, AtFlags::empty()).map_err(Into::into)
+}
+
+#[cfg(windows)]
+fn remove_copied_source(_path: &Path, original: fs::File) -> io::Result<()> {
+    windows_fs::mark_for_removal(&original)
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+fn remove_copied_source(path: &Path, original: fs::File) -> io::Result<()> {
+    drop(original);
+    remove_resolved_file(path)
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn remove_resolved_file(path: &Path) -> io::Result<()> {
+    let (parent, file_name) = resolved_parent_and_name(path)?;
+    rustix::fs::unlinkat(&parent, file_name, rustix::fs::AtFlags::empty()).map_err(Into::into)
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+fn remove_resolved_file(path: &Path) -> io::Result<()> {
+    fs::remove_file(path)
 }
 
 /// Replaces `target` without ever leaving it half-written. `write` fills a temporary sibling (a
@@ -277,42 +592,50 @@ fn remove_file_even_if_read_only(path: &Path) -> std::io::Result<()> {
 pub(crate) fn replace_file_atomically(
     target: &Path,
     copy_original: bool,
-    write: impl FnOnce(&Path) -> Result<(), String>,
+    write: impl FnOnce(&mut fs::File) -> Result<(), String>,
 ) -> Result<(), String> {
-    let parent = target
-        .parent()
-        .ok_or_else(|| "File has no parent directory".to_string())?;
     if target.file_name().is_none() {
         return Err("File has no name".to_string());
     }
-    // Hidden and with a .tmp extension, so the library watcher and scans ignore it. The name does
-    // not repeat the original, which could push a long file name past the file system's limit.
-    let temp_path = parent.join(format!(".tarab-{:016x}.tmp", rand::random::<u64>()));
+    let (location, mut staged) = StagedLocation::create(target)
+        .map_err(|e| format!("Failed to reserve a staging file: {e}"))?;
 
     let result = (|| {
-        if copy_original {
-            fs::copy(target, &temp_path)
-                .map_err(|e| format!("Failed to stage a copy of the file: {}", e))?;
+        let permissions = if copy_original {
+            let mut original = location
+                .open_original(target)
+                .map_err(|e| format!("Failed to open the original file: {e}"))?;
+            std::io::copy(&mut original, &mut staged)
+                .and_then(|_| staged.rewind())
+                .map_err(|e| format!("Failed to stage a copy of the file: {e}"))?;
+            Some(
+                original
+                    .metadata()
+                    .map_err(|e| e.to_string())?
+                    .permissions(),
+            )
+        } else {
+            None
+        };
+        write(&mut staged)?;
+        if let Some(permissions) = permissions {
+            staged
+                .set_permissions(permissions)
+                .map_err(|e| format!("Failed to preserve the file permissions: {e}"))?;
         }
-        write(&temp_path)?;
-        // Windows flushes only through a handle with write access.
-        fs::OpenOptions::new()
-            .write(true)
-            .open(&temp_path)
-            .and_then(|file| file.sync_all())
+        staged
+            .sync_all()
             .map_err(|e| format!("Failed to sync the updated file: {}", e))?;
-        fs::rename(&temp_path, target).map_err(|e| format!("Failed to replace the file: {}", e))
+        drop(staged);
+        location
+            .publish(target, true)
+            .map_err(|e| format!("Failed to replace the file: {e}"))
     })();
 
     if result.is_err() {
-        let _ = fs::remove_file(&temp_path);
-        return result;
+        location.discard();
     }
-    #[cfg(unix)]
-    if let Ok(dir) = fs::File::open(parent) {
-        let _ = dir.sync_all();
-    }
-    Ok(())
+    result
 }
 
 fn active_roots(grants: &[LibraryGrantRecord]) -> Vec<PathBuf> {
@@ -541,14 +864,12 @@ fn reauthorize_library_grant_blocking(
         .map_err(|e| format!("Selected folder path is invalid: {}", e))?;
     let canonical = fs::canonicalize(&selected)
         .map_err(|e| format!("Failed to resolve selected library folder: {}", e))?;
-    if !canonical.is_dir() {
-        return Err("Selected library path is not a folder".to_string());
-    }
+    let folder_path = validate_library_grant_folder(&canonical)?;
 
     #[cfg(windows)]
-    let canonical_string = canonical.to_string_lossy().replace('\\', "/");
+    let canonical_string = folder_path.replace('\\', "/");
     #[cfg(not(windows))]
-    let canonical_string = canonical.to_string_lossy().into_owned();
+    let canonical_string = folder_path.to_owned();
 
     let _mutation = GRANT_MUTATION.lock();
     let current = roots_state.read().grants.clone();
@@ -621,18 +942,39 @@ fn covering_grant<'a>(
         .find(|grant| grant_is_active(grant) && canonical.starts_with(grant_resolved_path(grant)))
 }
 
+fn validate_library_grant_folder(canonical: &Path) -> Result<&str, String> {
+    if !canonical.is_dir() {
+        return Err("Selected library path is not a folder".to_string());
+    }
+    // A launch intent stores the canonical folder shown during consent. If it now resolves to a
+    // different destination, that destination was never approved.
+    let resolved = fs::canonicalize(canonical)
+        .map_err(|e| format!("Failed to resolve selected library folder: {e}"))?;
+    if resolved != canonical {
+        return Err("The selected library folder changed. Choose it again.".to_string());
+    }
+    if canonical.parent().is_none() {
+        return Err("Choose a subfolder of the drive.".to_string());
+    }
+    let home = dirs::home_dir().and_then(|path| fs::canonicalize(path).ok());
+    if home.as_deref() == Some(canonical) {
+        return Err("Choose a folder inside your home directory.".to_string());
+    }
+    canonical
+        .to_str()
+        .ok_or_else(|| "The selected folder path cannot be stored as UTF-8.".to_string())
+}
+
 pub(crate) fn grant_library_path(
     app: &AppHandle,
     roots_state: &SharedLibraryRoots,
     canonical: PathBuf,
 ) -> Result<LibraryGrantSummary, String> {
-    if !canonical.is_dir() {
-        return Err("Selected library path is not a folder".to_string());
-    }
+    let folder_path = validate_library_grant_folder(&canonical)?;
     #[cfg(windows)]
-    let canonical_string = canonical.to_string_lossy().replace('\\', "/");
+    let canonical_string = folder_path.replace('\\', "/");
     #[cfg(not(windows))]
-    let canonical_string = canonical.to_string_lossy().into_owned();
+    let canonical_string = folder_path.to_owned();
     let _mutation = GRANT_MUTATION.lock();
     let current = roots_state.read().grants.clone();
     if let Some(existing) = covering_grant(&current, &canonical) {
@@ -661,6 +1003,9 @@ pub(crate) fn authorize_transient_file(
     path: &Path,
 ) -> Result<PathBuf, String> {
     let canonical = canonicalize_existing_path(path)?;
+    if canonical != path {
+        return Err("The file-open target changed. Open the file again.".to_string());
+    }
     if !canonical.is_file() {
         return Err("Launch file is not a regular file".to_string());
     }
@@ -684,13 +1029,21 @@ pub(crate) fn ensure_path_allowed_by_state(
     Ok(canonical)
 }
 
-pub(crate) fn consume_transient_file(roots_state: &SharedLibraryRoots, path: &Path) {
-    if let Ok(canonical) = canonicalize_existing_path(path) {
-        roots_state
-            .write()
-            .transient_files
-            .retain(|candidate| candidate != &canonical);
-    }
+pub(crate) fn submit_authorized_playback<T, E>(
+    roots_state: &SharedLibraryRoots,
+    path: &Path,
+    denied: impl FnOnce(String) -> E,
+    submit: impl FnOnce(&Path) -> Result<T, E>,
+) -> Result<T, E> {
+    // Reserve an exact-file launch grant and submit under one lock, even with concurrent invokes.
+    let mut state = roots_state.write();
+    let canonical =
+        ensure_path_allowed_by_state(path, &state, "play audio file").map_err(denied)?;
+    let pending = submit(&canonical)?;
+    state
+        .transient_files
+        .retain(|candidate| candidate != &canonical);
+    Ok(pending)
 }
 
 #[tauri::command]
@@ -855,8 +1208,10 @@ fn ensure_mutation_source_allowed(
 ) -> Result<PathBuf, String> {
     let metadata = fs::symlink_metadata(path)
         .map_err(|e| format!("Failed to inspect path {}: {}", path.display(), e))?;
-    if metadata.file_type().is_symlink() {
-        return Err(format!("Blocked {action} through a symbolic link"));
+    if !metadata.is_file() {
+        return Err(format!(
+            "Blocked {action}: the source must be a regular file"
+        ));
     }
     ensure_existing_path_allowed(path, roots, action)
 }
@@ -889,7 +1244,13 @@ pub(crate) fn collect_deletable_paths(
 
 fn create_destination_parent_dir(target: &Path) -> Result<(), String> {
     if let Some(parent) = target.parent() {
-        fs::create_dir_all(parent).map_err(|e| {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        let result = open_resolved_directory(parent, true).map(drop);
+        #[cfg(windows)]
+        let result = windows_fs::Directory::open(parent, true).map(drop);
+        #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+        let result = fs::create_dir_all(parent);
+        result.map_err(|e| {
             format!(
                 "Failed to create destination directory {}: {}",
                 parent.display(),
@@ -930,13 +1291,13 @@ pub async fn rename_file(
         if target.exists() {
             return Err("Target file already exists".into());
         }
-        let _target_canonical =
-            ensure_target_path_allowed(&target, &roots, "rename destination file")?;
-        fs::rename(&source_canonical, &target).map_err(|e| format!("Failed to rename: {}", e))?;
+        let target = ensure_target_path_allowed(&target, &roots, "rename destination file")?;
+        rename_without_replacing(&source_canonical, &target)
+            .map_err(|e| format!("Failed to rename: {}", e))?;
         let target_str = target.to_string_lossy().to_string();
         if let Err(err) = db.rename_track_path(&old_path, &target_str) {
             // Try to restore original file path if DB update fails.
-            let rollback_result = fs::rename(&target, &source_canonical);
+            let rollback_result = rename_without_replacing(&target, &source_canonical);
             return match rollback_result {
                 Ok(()) => Err(format!(
                     "Failed to update database after rename, operation rolled back: {}",
@@ -948,7 +1309,7 @@ pub async fn rename_file(
                 )),
             };
         }
-        let _ = audio.source_renamed(old_path, target_str.clone());
+        let _ = audio.source_renamed(old_path, source_canonical, target);
         Ok(target_str)
     })
     .await
@@ -983,7 +1344,7 @@ pub async fn move_file(
         if target.exists() {
             return Err("Target file already exists".into());
         }
-        let _target_canonical = ensure_target_path_allowed(&target, &roots, "move destination file")?;
+        let target = ensure_target_path_allowed(&target, &roots, "move destination file")?;
         create_destination_parent_dir(&target)?;
         move_path(&source_canonical, &target).map_err(|e| format!("Failed to move file: {}", e))?;
         let target_str = target.to_string_lossy().to_string();
@@ -1001,7 +1362,7 @@ pub async fn move_file(
                 )),
             };
         }
-        let _ = audio.source_renamed(old_path, target_str.clone());
+        let _ = audio.source_renamed(old_path, source_canonical, target);
         Ok(target_str)
     })
     .await
@@ -1061,7 +1422,11 @@ pub async fn trash_files(
                 .unwrap_or("audio-file")
                 .to_string();
             let stored_path = entry_dir.join(&stored_file_name);
-            if let Err(error) = fs::create_dir(&entry_dir) {
+            #[cfg(windows)]
+            let create = windows_fs::create_directory(&entry_dir);
+            #[cfg(not(windows))]
+            let create = fs::create_dir(&entry_dir);
+            if let Err(error) = create {
                 results.push(FileMutationResult {
                     path: original_path,
                     status: "failed".to_string(),
@@ -1085,7 +1450,7 @@ pub async fn trash_files(
                 track,
             };
             if let Err(error) = write_trash_record(&entry_dir.join(TRASH_RECORD_FILE), &record) {
-                let _ = fs::remove_dir(&entry_dir);
+                discard_trash_entry(&entry_dir);
                 results.push(FileMutationResult {
                     path: original_path,
                     status: "failed".to_string(),
@@ -1098,8 +1463,10 @@ pub async fn trash_files(
                 continue;
             }
             if let Err(error) = move_path(&canonical_path, &stored_path) {
-                let _ = fs::remove_file(entry_dir.join(TRASH_RECORD_FILE));
-                let _ = fs::remove_dir(&entry_dir);
+                let has_recovery_copy = stored_path.is_file();
+                if !has_recovery_copy {
+                    discard_trash_entry(&entry_dir);
+                }
                 results.push(FileMutationResult {
                     path: original_path,
                     status: "failed".to_string(),
@@ -1107,15 +1474,14 @@ pub async fn trash_files(
                     error_code: Some("fileTrashFailed".to_string()),
                     recoverable: true,
                     error_message: Some(error.to_string()),
-                    undo_token: None,
+                    undo_token: has_recovery_copy.then_some(token),
                 });
                 continue;
             }
             if let Err(error) = db.delete_tracks(std::slice::from_ref(&original_path)) {
                 let rollback = move_path(&stored_path, &canonical_path);
                 if rollback.is_ok() {
-                    let _ = fs::remove_file(entry_dir.join(TRASH_RECORD_FILE));
-                    let _ = fs::remove_dir(&entry_dir);
+                    discard_trash_entry(&entry_dir);
                 }
                 results.push(FileMutationResult {
                     path: original_path,
@@ -1209,23 +1575,21 @@ fn purge_trash_entries(trash_root: &Path, tokens: Vec<String>) -> Vec<FileMutati
         .into_iter()
         .map(|token| {
             let entry_dir = trash_root.join(&token);
-            let outcome = if !valid_undo_token(&token) {
-                Err("The Trash item is invalid".to_string())
-            } else {
-                read_trash_record(&entry_dir.join(TRASH_RECORD_FILE))
-                    .and_then(|record| {
-                        if record.token == token {
-                            Ok(record.original_path)
-                        } else {
-                            Err("The Trash item is invalid".to_string())
-                        }
-                    })
-                    .and_then(|original_path| {
-                        fs::remove_dir_all(&entry_dir)
-                            .map(|()| original_path)
-                            .map_err(|e| format!("Failed to delete the Trash item: {e}"))
-                    })
-            };
+            let outcome = (|| {
+                if !valid_undo_token(&token) {
+                    return Err("The Trash item is invalid".to_string());
+                }
+                #[cfg(windows)]
+                let _parent = windows_fs::Directory::for_file(&entry_dir)
+                    .map_err(|e| format!("Failed to open the Trash folder: {e}"))?;
+                let record = read_trash_record(&entry_dir.join(TRASH_RECORD_FILE))?;
+                if record.token != token {
+                    return Err("The Trash item is invalid".to_string());
+                }
+                fs::remove_dir_all(&entry_dir)
+                    .map_err(|e| format!("Failed to delete the Trash item: {e}"))?;
+                Ok(record.original_path)
+            })();
             match outcome {
                 Ok(original_path) => FileMutationResult {
                     path: original_path,
@@ -1346,15 +1710,16 @@ pub async fn restore_trashed_files(
                 continue;
             }
             let stored_path = entry_dir.join(&record.stored_file_name);
-            let validation = if original_path.exists() {
+            let destination = if original_path.exists() {
                 Err("A file already exists at the original path".to_string())
             } else if !stored_path.is_file() {
                 Err("The recoverable Trash file is missing".to_string())
             } else {
                 ensure_target_path_allowed(&original_path, &roots, "restore file from Trash")
-                    .map(|_| ())
             };
-            if let Err(error) = validation {
+            let target = match destination {
+                Ok(target) => target,
+                Err(error) => {
                 results.push(FileMutationResult {
                     path: record.original_path,
                     status: "failed".to_string(),
@@ -1365,22 +1730,25 @@ pub async fn restore_trashed_files(
                     undo_token: Some(token),
                 });
                 continue;
-            }
-            if let Err(error) = move_path(&stored_path, &original_path) {
+                }
+            };
+            if let Err(error) = create_destination_parent_dir(&target)
+                .and_then(|()| move_path(&stored_path, &target).map_err(|error| error.to_string()))
+            {
                 results.push(FileMutationResult {
                     path: record.original_path,
                     status: "failed".to_string(),
                     operation: "restore".to_string(),
                     error_code: Some("fileRestoreFailed".to_string()),
                     recoverable: true,
-                    error_message: Some(error.to_string()),
+                    error_message: Some(error),
                     undo_token: Some(token),
                 });
                 continue;
             }
             if let Some(track) = &record.track {
                 if let Err(error) = db.upsert_tracks_batch(std::slice::from_ref(track)) {
-                    let rollback = move_path(&original_path, &stored_path);
+                    let rollback = move_path(&target, &stored_path);
                     results.push(FileMutationResult {
                         path: record.original_path,
                         status: "failed".to_string(),
@@ -1395,8 +1763,7 @@ pub async fn restore_trashed_files(
                     continue;
                 }
             }
-            let _ = fs::remove_file(entry_dir.join(TRASH_RECORD_FILE));
-            let _ = fs::remove_dir(&entry_dir);
+            discard_trash_entry(&entry_dir);
             results.push(FileMutationResult {
                 path: record.original_path,
                 status: "success".to_string(),
@@ -1457,7 +1824,8 @@ pub async fn delete_files(
                 }
             };
 
-            if let Err(error) = fs::remove_file(&canonical_path) {
+            let deleted = remove_resolved_file(&canonical_path);
+            if let Err(error) = deleted {
                 results.push(FileMutationResult {
                     path: original_path,
                     status: "failed".to_string(),
@@ -1511,7 +1879,7 @@ mod tests {
             .as_nanos();
         let dir = std::env::temp_dir().join(format!("tarab-file-ops-{}-{}", name, nonce));
         fs::create_dir_all(&dir).expect("create temp dir");
-        dir
+        fs::canonicalize(dir).expect("resolved fixture directory")
     }
 
     fn directory_entries(dir: &Path) -> Vec<String> {
@@ -1538,6 +1906,56 @@ mod tests {
         let (_, current) = grants_snapshot(&state);
         store_roots_if_current(&state, current, vec![PathBuf::from("/music")]);
         assert_eq!(state.read().roots, vec![PathBuf::from("/music")]);
+    }
+
+    #[test]
+    fn library_grant_folder_rejects_the_filesystem_root() {
+        let canonical = fs::canonicalize(std::env::temp_dir()).expect("canonical temp directory");
+        let root = canonical.ancestors().last().expect("filesystem root");
+        assert!(validate_library_grant_folder(root).is_err());
+    }
+
+    #[test]
+    fn library_grant_folder_rejects_the_bare_home_directory() {
+        let home = dirs::home_dir().expect("home directory");
+        let canonical = fs::canonicalize(home).expect("canonical home directory");
+        assert!(validate_library_grant_folder(&canonical).is_err());
+    }
+
+    #[test]
+    fn library_grant_folder_accepts_a_music_directory() {
+        let directory = temp_dir("grant-folder");
+        let canonical = fs::canonicalize(&directory).expect("canonical music directory");
+        let result = validate_library_grant_folder(&canonical);
+        let _ = fs::remove_dir_all(directory);
+        assert!(result.is_ok());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn library_grant_folder_rejects_a_name_that_cannot_be_stored_losslessly() {
+        use std::os::unix::ffi::OsStringExt;
+
+        let directory = temp_dir("grant-folder-encoding");
+        let folder = directory.join(std::ffi::OsString::from_vec(vec![b'm', 0xff]));
+        fs::create_dir(&folder).expect("create a directory with a non-UTF-8 name");
+        let canonical = fs::canonicalize(folder).expect("canonical music directory");
+
+        let result = validate_library_grant_folder(&canonical);
+
+        fs::remove_dir_all(directory).expect("remove test directory");
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn previously_stored_root_grants_still_activate() {
+        let canonical = fs::canonicalize(std::env::temp_dir()).expect("canonical temp directory");
+        let root = canonical.ancestors().last().expect("filesystem root");
+        let grant = LibraryGrantRecord {
+            id: "existing-root".to_string(),
+            path: root.to_string_lossy().into_owned(),
+        };
+        assert!(active_roots(&[grant]).iter().any(|path| path == root));
     }
 
     #[test]
@@ -1576,6 +1994,148 @@ mod tests {
     }
 
     #[test]
+    fn moves_preserve_an_existing_destination() {
+        let dir = temp_dir("occupied-destination");
+        let source = dir.join("source.flac");
+        let target = dir.join("target.flac");
+
+        for cross_device in [false, true] {
+            fs::write(&source, b"source audio").unwrap();
+            fs::write(&target, b"existing audio").unwrap();
+            let result = if cross_device {
+                move_path_with(
+                    &source,
+                    &target,
+                    |_, _| Err(io::ErrorKind::CrossesDevices.into()),
+                    remove_copied_source,
+                )
+            } else {
+                move_path(&source, &target)
+            };
+            assert_eq!(
+                result.unwrap_err().kind(),
+                std::io::ErrorKind::AlreadyExists
+            );
+            assert_eq!(fs::read(&source).unwrap(), b"source audio");
+            assert_eq!(fs::read(&target).unwrap(), b"existing audio");
+            assert_eq!(directory_entries(&dir), ["source.flac", "target.flac"]);
+        }
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    #[ignore = "requires a writable network test directory"]
+    fn network_drive_moves_never_replace_existing_files() {
+        let root = std::env::var_os("TARAB_NETWORK_TEST_ROOT")
+            .expect("select an existing writable directory on the network drive");
+        let temp = fs::canonicalize(root).unwrap().join(format!(
+            ".tarab-network-test-{:032x}",
+            rand::random::<u128>()
+        ));
+        fs::create_dir(&temp).unwrap();
+        let source = temp.join("source.flac");
+        let occupied = temp.join("existing.flac");
+        let new = temp.join("new.flac");
+        let local = temp_dir("network-copy");
+        let local_source = fs::canonicalize(&local).unwrap().join("local.flac");
+        let copied = temp.join("copied.flac");
+        let result = (|| -> io::Result<_> {
+            fs::write(&source, b"source")?;
+            fs::write(&occupied, b"keep")?;
+            let rejected_collision = move_path(&source, &occupied).is_err();
+            let original = fs::read(&occupied)?;
+            move_path(&source, &new)?;
+            fs::write(&local_source, b"local source")?;
+            let rejected_copy_collision = move_path(&local_source, &occupied).is_err();
+            let original_after_copy = fs::read(&occupied)?;
+            move_path(&local_source, &copied)?;
+            Ok((
+                rejected_collision,
+                original,
+                fs::read(&new)?,
+                !source.exists(),
+                rejected_copy_collision,
+                original_after_copy,
+                fs::read(&copied)?,
+                !local_source.exists(),
+            ))
+        })();
+        fs::remove_dir_all(&temp).unwrap();
+        fs::remove_dir_all(&local).unwrap();
+        let (
+            rejected_collision,
+            original,
+            moved,
+            source_removed,
+            rejected_copy_collision,
+            original_after_copy,
+            copied,
+            local_source_removed,
+        ) = result.unwrap();
+        assert!(rejected_collision);
+        assert_eq!(original, b"keep");
+        assert_eq!(moved, b"source");
+        assert!(source_removed);
+        assert!(rejected_copy_collision);
+        assert_eq!(original_after_copy, b"keep");
+        assert_eq!(copied, b"local source");
+        assert!(local_source_removed);
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn hard_link_fallback_moves_only_to_an_empty_destination() {
+        use std::ffi::OsStr;
+
+        let dir = temp_dir("hard-link-move");
+        let source = dir.join("source.flac");
+        let target = dir.join("target.flac");
+        let parent = open_resolved_directory(&dir, false).unwrap();
+        let move_file = || {
+            link_then_remove(
+                &parent,
+                OsStr::new("source.flac"),
+                &parent,
+                OsStr::new("target.flac"),
+            )
+        };
+        fs::write(&source, b"source audio").unwrap();
+        fs::write(&target, b"existing audio").unwrap();
+        assert_eq!(
+            move_file().unwrap_err().kind(),
+            io::ErrorKind::AlreadyExists
+        );
+        assert_eq!(fs::read(&source).unwrap(), b"source audio");
+        assert_eq!(fs::read(&target).unwrap(), b"existing audio");
+
+        fs::remove_file(&target).unwrap();
+        move_file().unwrap();
+        assert!(!source.exists());
+        assert_eq!(fs::read(&target).unwrap(), b"source audio");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn opens_files_through_search_only_directories() {
+        use std::io::Read;
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = temp_dir("search-only");
+        let file = dir.join("song.flac");
+        fs::write(&file, b"audio bytes").unwrap();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o111)).unwrap();
+        let result = open_resolved_file(&file).and_then(|mut file| {
+            let mut bytes = Vec::new();
+            file.read_to_end(&mut bytes)?;
+            Ok(bytes)
+        });
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::remove_dir_all(dir).unwrap();
+        assert_eq!(result.unwrap(), b"audio bytes");
+    }
+
+    #[test]
     fn a_move_across_volumes_copies_then_removes_the_source() {
         // Regression for QA-02: Trash and Move used fs::rename, which fails across volumes.
         let dir = temp_dir("cross-device-move");
@@ -1587,7 +2147,7 @@ mod tests {
         let cross_device = |_: &Path, _: &Path| -> std::io::Result<()> {
             Err(std::io::Error::from(std::io::ErrorKind::CrossesDevices))
         };
-        move_path_with(&source, &target, cross_device).expect("move");
+        move_path_with(&source, &target, cross_device, remove_copied_source).expect("move");
 
         assert!(!source.exists());
         assert_eq!(fs::read(&target).expect("read target"), b"audio bytes");
@@ -1601,7 +2161,8 @@ mod tests {
         permissions.set_readonly(true);
         fs::set_permissions(&read_only, permissions).expect("set read-only");
         let moved = dir.join("trash").join("ripped.flac");
-        move_path_with(&read_only, &moved, cross_device).expect("move read-only file");
+        move_path_with(&read_only, &moved, cross_device, remove_copied_source)
+            .expect("move read-only file");
         assert!(!read_only.exists());
         assert_eq!(fs::read(&moved).expect("read moved"), b"ripped");
         assert!(fs::metadata(&moved)
@@ -1609,6 +2170,27 @@ mod tests {
             .permissions()
             .readonly());
         let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_cross_volume_move_retains_the_copy_when_source_cleanup_fails() {
+        let dir = temp_dir("cross-device-cleanup");
+        let source = dir.join("source.flac");
+        let target = dir.join("destination.flac");
+        fs::write(&source, b"audio bytes").unwrap();
+
+        let error = move_path_with(
+            &source,
+            &target,
+            |_, _| Err(io::ErrorKind::CrossesDevices.into()),
+            |_, _| Err(io::ErrorKind::PermissionDenied.into()),
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("The destination was saved"));
+        assert_eq!(fs::read(&source).unwrap(), b"audio bytes");
+        assert_eq!(fs::read(&target).unwrap(), b"audio bytes");
+        assert_eq!(directory_entries(&dir), ["destination.flac", "source.flac"]);
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -1620,7 +2202,7 @@ mod tests {
         fs::write(&track, b"original audio").expect("write track");
 
         let result = replace_file_atomically(&track, true, |staged| {
-            fs::write(staged, b"half-wri").expect("partial write");
+            staged.write_all(b"half-wri").expect("partial write");
             Err("disk full".to_string())
         });
 
@@ -1637,8 +2219,15 @@ mod tests {
         fs::write(&track, b"original audio").expect("write track");
 
         replace_file_atomically(&track, true, |staged| {
-            assert_eq!(fs::read(staged).expect("staged copy"), b"original audio");
-            fs::write(staged, b"tagged audio").map_err(|e| e.to_string())
+            use std::io::Read;
+            let mut bytes = Vec::new();
+            staged.read_to_end(&mut bytes).expect("staged copy");
+            assert_eq!(bytes, b"original audio");
+            staged
+                .rewind()
+                .and_then(|_| staged.set_len(0))
+                .and_then(|_| staged.write_all(b"tagged audio"))
+                .map_err(|e| e.to_string())
         })
         .expect("replace");
 
@@ -1788,11 +2377,23 @@ mod tests {
         fs::write(&sibling, b"audio").expect("write sibling");
         let state = create_library_roots_state();
 
-        authorize_transient_file(&state, &allowed).expect("authorize exact file");
+        let approved = fs::canonicalize(&allowed).expect("canonical launch file");
+        authorize_transient_file(&state, &approved).expect("authorize exact file");
         assert!(ensure_path_allowed_by_state(&allowed, &state.read(), "test").is_ok());
         assert!(ensure_path_allowed_by_state(&sibling, &state.read(), "test").is_err());
 
-        consume_transient_file(&state, &allowed);
+        assert!(
+            submit_authorized_playback(&state, &allowed, std::convert::identity, |_| Err::<(), _>(
+                "Offline".into()
+            ))
+            .is_err()
+        );
+        let resolved =
+            submit_authorized_playback(&state, &allowed, std::convert::identity, |path| {
+                Ok(path.to_path_buf())
+            })
+            .unwrap();
+        assert_eq!(resolved, approved);
         assert!(ensure_path_allowed_by_state(&allowed, &state.read(), "test").is_err());
         let _ = fs::remove_dir_all(root);
     }
@@ -1958,6 +2559,36 @@ mod tests {
 
         let _ = fs::remove_dir_all(allowed_root);
     }
+
+    #[test]
+    fn track_reveal_uses_the_validated_file_in_a_granted_folder() {
+        let root = temp_dir("reveal-track");
+        let granted = root.join("music");
+        let albums = granted.join("albums");
+        fs::create_dir_all(&albums).expect("create library folder");
+        let track = granted.join("song.mp3");
+        fs::write(&track, b"track").expect("create library track");
+        let other = root.join("other.mp3");
+        fs::write(&other, b"track").expect("create track outside the library");
+        let roots = [fs::canonicalize(&granted).expect("resolve library folder")];
+
+        assert_eq!(
+            resolve_track_reveal_path(&albums.join("..").join("song.mp3"), &roots).unwrap(),
+            fs::canonicalize(&track).expect("resolve library track")
+        );
+        assert!(resolve_track_reveal_path(&other, &roots).is_err());
+        assert!(resolve_track_reveal_path(&granted, &roots).is_err());
+
+        let _ = fs::remove_dir_all(root);
+    }
+}
+
+fn resolve_track_reveal_path(path: &Path, roots: &[PathBuf]) -> Result<PathBuf, String> {
+    let canonical = ensure_existing_path_allowed(path, roots, "reveal file path")?;
+    if !canonical.is_file() {
+        return Err("Reveal requires a file in a library folder".to_string());
+    }
+    Ok(canonical)
 }
 
 #[tauri::command]
@@ -1967,40 +2598,19 @@ pub async fn reveal_in_file_manager(
 ) -> Result<(), String> {
     let roots_state = roots_state.inner().clone();
     spawn_blocking(move || {
-        let p = PathBuf::from(&path);
-        if !p.exists() {
-            return Err("Path does not exist".to_string());
-        }
         let roots = roots_state.read().roots.clone();
-        let canonical = canonicalize_existing_path(&p)?;
-        ensure_path_allowed(&canonical, &roots, "reveal file path")?;
-        #[cfg(target_os = "macos")]
-        {
-            std::process::Command::new("open")
-                .arg("-R")
-                .arg(&p)
-                .status()
-                .map_err(|e| format!("Failed to reveal: {}", e))?;
-        }
-        #[cfg(target_os = "windows")]
-        {
-            std::process::Command::new("explorer")
-                .arg("/select,")
-                .arg(&p)
-                .status()
-                .map_err(|e| format!("Failed to reveal: {}", e))?;
-        }
+        let canonical = resolve_track_reveal_path(Path::new(&path), &roots)?;
         #[cfg(target_os = "linux")]
-        {
-            let dir = p
+        let result = tauri_plugin_opener::open_path(
+            canonical
                 .parent()
-                .ok_or_else(|| "No parent directory".to_string())?;
-            std::process::Command::new("xdg-open")
-                .arg(dir)
-                .status()
-                .map_err(|e| format!("Failed to reveal: {}", e))?;
-        }
-        Ok(())
+                .ok_or_else(|| "No parent directory".to_string())?,
+            None::<&str>,
+        );
+        #[cfg(not(target_os = "linux"))]
+        let result = tauri_plugin_opener::reveal_item_in_dir(canonical);
+
+        result.map_err(|error| format!("Failed to reveal: {error}"))
     })
     .await
     .map_err(|e| e.to_string())?

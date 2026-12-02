@@ -57,5 +57,13 @@ pub fn init<R: Runtime>() -> TauriPlugin<R> {
             app.manage(media);
             Ok(())
         })
+        .on_event(|app, event| {
+            #[cfg(target_os = "linux")]
+            if matches!(event, tauri::RunEvent::Exit) {
+                if let Some(media) = app.try_state::<Media<R>>() {
+                    let _ = media.clear_metadata();
+                }
+            }
+        })
         .build()
 }

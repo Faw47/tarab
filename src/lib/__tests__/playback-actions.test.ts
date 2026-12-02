@@ -1,5 +1,9 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { getPlaybackInterventionEpoch } from '../../features/app/playback-generation';
+import {
+  getPlaybackInterventionEpoch,
+  isCurrentPlaybackGeneration,
+  resetPlaybackGenerationForTests,
+} from '../../features/app/playback-generation';
 import { usePlayerStore } from '../../store/player-store';
 import type { Track } from '../../types';
 import {
@@ -12,12 +16,13 @@ import {
   startPlayback,
   stopCurrentPlayback,
   switchAudioOutputDevice,
+  toggleCurrentPlayback,
 } from '../playback-actions';
 
 const { playTrackMock, stopPlaybackMock, pausePlaybackMock, seekPlaybackMock, resumePlaybackMock } =
   vi.hoisted(() => ({
     playTrackMock: vi.fn(async (_filePath: string, _startPos?: number): Promise<number> => 1),
-    stopPlaybackMock: vi.fn(async (): Promise<void> => undefined),
+    stopPlaybackMock: vi.fn(async (): Promise<number> => 2),
     pausePlaybackMock: vi.fn(async (): Promise<void> => undefined),
     seekPlaybackMock: vi.fn(async (_position: number): Promise<void> => undefined),
     resumePlaybackMock: vi.fn(async (): Promise<void> => undefined),
@@ -55,7 +60,7 @@ describe('startPlayback', () => {
     playTrackMock.mockReset();
     playTrackMock.mockResolvedValue(1);
     stopPlaybackMock.mockReset();
-    stopPlaybackMock.mockResolvedValue(undefined);
+    stopPlaybackMock.mockResolvedValue(2);
     pausePlaybackMock.mockReset();
     pausePlaybackMock.mockResolvedValue(undefined);
     seekPlaybackMock.mockReset();
@@ -88,17 +93,93 @@ describe('overlapping source requests', () => {
     playTrackMock.mockReset();
     playTrackMock.mockResolvedValue(1);
     stopPlaybackMock.mockReset();
-    stopPlaybackMock.mockResolvedValue(undefined);
+    stopPlaybackMock.mockResolvedValue(2);
     pausePlaybackMock.mockReset();
     pausePlaybackMock.mockResolvedValue(undefined);
     seekPlaybackMock.mockReset();
     seekPlaybackMock.mockResolvedValue(undefined);
     resumePlaybackMock.mockReset();
     resumePlaybackMock.mockResolvedValue(undefined);
+    resetPlaybackGenerationForTests();
     usePlayerStore.setState(initialPlayerState, true);
   });
 
-  it('keeps the newer track when an earlier start completes late', async () => {
+  it('sends Stop after an earlier Play reaches the native queue', async () => {
+    let finishPlay: (generation: number) => void = () => undefined;
+    playTrackMock.mockImplementationOnce(
+      () =>
+        new Promise<number>((resolve) => {
+          finishPlay = resolve;
+        }),
+    );
+
+    const play = startPlayback(track('first'));
+    await Promise.resolve();
+    const stop = stopCurrentPlayback();
+    await Promise.resolve();
+    const stopDispatchedEarly = stopPlaybackMock.mock.calls.length > 0;
+    finishPlay(91);
+    stopPlaybackMock.mockResolvedValueOnce(92);
+    await Promise.all([play, stop]);
+
+    expect(stopDispatchedEarly).toBe(false);
+    expect(stopPlaybackMock).toHaveBeenCalledOnce();
+    expect(usePlayerStore.getState().hasActivePlayback).toBe(false);
+    expect(isCurrentPlaybackGeneration({ generation: 91 })).toBe(false);
+    expect(isCurrentPlaybackGeneration({ generation: 92 })).toBe(true);
+  });
+
+  it('keeps the accepted source selected if its queued replacement fails', async () => {
+    let finishPlay: (generation: number) => void = () => undefined;
+    playTrackMock.mockImplementationOnce(
+      () =>
+        new Promise<number>((resolve) => {
+          finishPlay = resolve;
+        }),
+    );
+    playTrackMock.mockRejectedValueOnce(new Error('File not found'));
+
+    const play = startPlayback(track('first'));
+    await Promise.resolve();
+    const replacement = expect(startPlayback(track('missing'))).rejects.toThrow('File not found');
+    finishPlay(92);
+    await Promise.all([play, replacement]);
+
+    expect(usePlayerStore.getState().currentTrack?.id).toBe('first');
+    expect(usePlayerStore.getState().isPlaying).toBe(true);
+  });
+
+  it('evaluates rapid toggles against the last applied transport state', async () => {
+    usePlayerStore.setState({
+      currentTrack: track('first'),
+      hasActivePlayback: true,
+      isPlaying: true,
+    });
+
+    await Promise.all([toggleCurrentPlayback(), toggleCurrentPlayback()]);
+
+    expect(pausePlaybackMock).toHaveBeenCalledOnce();
+    expect(resumePlaybackMock).toHaveBeenCalledOnce();
+    expect(usePlayerStore.getState().isPlaying).toBe(true);
+  });
+
+  it('makes the editor track the active source and keeps the queue', async () => {
+    const first = track('first');
+    const preview = track('preview', { duration: 42 });
+    usePlayerStore.getState().setQueue([first]);
+    usePlayerStore.setState({ currentTrack: first, currentTime: 90, duration: first.duration });
+
+    await startEditorPreview(preview);
+
+    expect(playTrackMock).toHaveBeenCalledWith(preview.filePath, undefined);
+    const state = usePlayerStore.getState();
+    expect(state.currentTrack).toEqual(preview);
+    expect(state.duration).toBe(42);
+    expect(state.currentTime).toBe(0);
+    expect(state.queue.map((item) => item.id)).toEqual(['first']);
+  });
+
+  it('plays the newer selection after a delayed earlier Play', async () => {
     let resolveOlder: (generation: number) => void = () => undefined;
     playTrackMock.mockImplementationOnce(
       () =>
@@ -109,15 +190,16 @@ describe('overlapping source requests', () => {
     playTrackMock.mockResolvedValueOnce(91);
 
     const older = startPlayback(track('older'));
-    await startPlayback(track('newer'));
+    await Promise.resolve();
+    const newer = startPlayback(track('newer'));
     resolveOlder(90);
-    await older;
+    await Promise.all([older, newer]);
 
     expect(usePlayerStore.getState().currentTrack?.id).toBe('newer');
     expect(usePlayerStore.getState().isPlaying).toBe(true);
   });
 
-  it('rechecks an intervention between command settlement and the UI commit', async () => {
+  it('commits the accepted source before dispatching its replacement', async () => {
     let finishOlder: (generation: number) => void = () => undefined;
     let finishNewer: (generation: number) => void = () => undefined;
     playTrackMock
@@ -135,15 +217,15 @@ describe('overlapping source requests', () => {
       );
 
     const older = startPlayback(track('older'));
-    finishOlder(90);
     await Promise.resolve();
     const newer = startPlayback(track('newer'));
+    finishOlder(90);
     await older;
     const committedTrack = usePlayerStore.getState().currentTrack;
     finishNewer(91);
     await newer;
 
-    expect(committedTrack).toBeNull();
+    expect(committedTrack?.id).toBe('older');
     expect(usePlayerStore.getState().currentTrack?.id).toBe('newer');
   });
 
@@ -157,6 +239,7 @@ describe('overlapping source requests', () => {
     );
 
     const older = startPlayback(track('older'));
+    await Promise.resolve();
     failOlder(new Error('Obsolete failure'));
     await Promise.resolve();
     await startPlayback(track('newer'));
@@ -182,12 +265,13 @@ describe('overlapping source requests', () => {
 
     const next = playAdjacentTrack('next');
     await Promise.resolve();
-    await startPlayback(track('new-selection'));
+    const selected = startPlayback(track('new-selection'));
     resolveNext(92);
     await expect(next).resolves.toBeNull();
+    await selected;
 
     expect(usePlayerStore.getState().currentTrack?.id).toBe('new-selection');
-    expect(usePlayerStore.getState().queueIndex).toBe(0);
+    expect(usePlayerStore.getState().queueIndex).toBe(1);
   });
 
   it.each([
@@ -210,18 +294,16 @@ describe('overlapping source requests', () => {
     const first = playAdjacentTrack('next');
     const second = playAdjacentTrack('next');
     await Promise.resolve();
-    if (intervention === 'stop') {
-      await stopCurrentPlayback();
-    } else {
-      await startPlayback(track('new-selection'));
-    }
+    const replacement =
+      intervention === 'stop' ? stopCurrentPlayback() : startPlayback(track('new-selection'));
     finishNext(92);
 
     await expect(first).resolves.toBeNull();
     await expect(second).resolves.toBeNull();
+    await replacement;
     expect(playTrackMock).toHaveBeenCalledTimes(intervention === 'stop' ? 1 : 2);
     expect(usePlayerStore.getState().currentTrack?.id).toBe(
-      intervention === 'stop' ? 'first' : 'new-selection',
+      intervention === 'stop' ? 'second' : 'new-selection',
     );
     expect(usePlayerStore.getState().isPlaying).toBe(intervention === 'play');
     expect(usePlayerStore.getState().hasActivePlayback).toBe(intervention === 'play');
@@ -249,10 +331,11 @@ describe('overlapping source requests', () => {
         }),
     );
 
-    const preview = startEditorPreview('/music/preview.mp3');
-    await startPlayback(track('newer'));
+    const preview = startEditorPreview(track('preview'));
+    await Promise.resolve();
+    const newer = startPlayback(track('newer'));
     finishPreview(8);
-    await preview;
+    await Promise.all([preview, newer]);
 
     expect(usePlayerStore.getState().currentTrack?.id).toBe('newer');
     expect(usePlayerStore.getState().isPlaying).toBe(true);
@@ -279,7 +362,7 @@ describe('overlapping source requests', () => {
     const operations = {
       start: () => startPlayback(track('older')),
       next: () => playAdjacentTrack('next'),
-      preview: () => startEditorPreview('/music/preview.mp3'),
+      preview: () => startEditorPreview(track('preview')),
       pause: pauseCurrentPlayback,
       resume: resumeCurrentPlayback,
       seek: () => seekToPosition(75),
@@ -293,10 +376,11 @@ describe('overlapping source requests', () => {
 
     const older = operations[action]();
     await Promise.resolve();
-    await startPlayback(track('newer'));
+    const newer = startPlayback(track('newer'));
     failOlder(new Error('Superseded decoder/device failure'));
 
     await expect(older).resolves.not.toThrow();
+    await newer;
     expect(usePlayerStore.getState().currentTrack?.id).toBe('newer');
     expect(usePlayerStore.getState().isPlaying).toBe(true);
     expect(usePlayerStore.getState().currentTime).toBe(0);
@@ -319,9 +403,10 @@ describe('overlapping source requests', () => {
     );
 
     const seek = seekToPosition(75);
-    await startPlayback(track('newer'));
+    await Promise.resolve();
+    const newer = startPlayback(track('newer'));
     finishSeek();
-    await seek;
+    await Promise.all([seek, newer]);
 
     expect(usePlayerStore.getState().currentTime).toBe(0);
   });
@@ -336,26 +421,28 @@ describe('overlapping source requests', () => {
     );
 
     const pause = pauseCurrentPlayback();
-    await startPlayback(track('newer'));
+    await Promise.resolve();
+    const newer = startPlayback(track('newer'));
     finishPause();
-    await pause;
+    await Promise.all([pause, newer]);
 
     expect(usePlayerStore.getState().isPlaying).toBe(true);
   });
 
   it('does not mark newer playback stopped when an older stop completes late', async () => {
-    let finishStop: () => void = () => undefined;
+    let finishStop: (generation: number) => void = () => undefined;
     stopPlaybackMock.mockImplementationOnce(
       () =>
-        new Promise<void>((resolve) => {
+        new Promise<number>((resolve) => {
           finishStop = resolve;
         }),
     );
 
     const oldStop = stopCurrentPlayback();
-    await startPlayback(track('newer'));
-    finishStop();
-    await oldStop;
+    await Promise.resolve();
+    const newer = startPlayback(track('newer'));
+    finishStop(2);
+    await Promise.all([oldStop, newer]);
 
     expect(usePlayerStore.getState().currentTrack?.id).toBe('newer');
     expect(usePlayerStore.getState().isPlaying).toBe(true);
@@ -364,6 +451,23 @@ describe('overlapping source requests', () => {
 });
 
 describe('playback interventions', () => {
+  it('commits an acknowledged crossfade before a queued Next selects its track', async () => {
+    resetPlaybackGenerationForTests();
+    const queue = [track('first'), track('second'), track('third')];
+    usePlayerStore.setState(initialPlayerState, true);
+    usePlayerStore.getState().setQueue(queue);
+    usePlayerStore.getState().activateTrackAtIndex(0);
+    playTrackMock.mockClear();
+    playTrackMock.mockResolvedValueOnce(3);
+
+    const fade = crossfadeToSource({ track: queue[1], index: 1 }, 4);
+    const next = playAdjacentTrack('next');
+    await Promise.all([fade, next]);
+
+    expect(playTrackMock).toHaveBeenCalledWith('/music/third.mp3');
+    expect(usePlayerStore.getState().currentTrack?.id).toBe('third');
+  });
+
   it('marks commands that replace or stop the source, not seeks, device switches or crossfades', async () => {
     const before = getPlaybackInterventionEpoch();
     await startPlayback(track('first'));
@@ -373,7 +477,7 @@ describe('playback interventions', () => {
     // These apply to the incoming source of a crossfade the backend already started.
     await seekToPosition(30);
     await switchAudioOutputDevice('Speakers');
-    await crossfadeToSource('/music/next.mp3', 4);
+    await crossfadeToSource({ track: track('next'), index: -1 }, 4);
     expect(getPlaybackInterventionEpoch()).toBe(before + 2);
   });
 });
@@ -384,7 +488,7 @@ describe('adjacent track transitions (PB-28)', () => {
     playTrackMock.mockReset();
     playTrackMock.mockResolvedValue(1);
     stopPlaybackMock.mockReset();
-    stopPlaybackMock.mockResolvedValue(undefined);
+    stopPlaybackMock.mockResolvedValue(2);
     pausePlaybackMock.mockReset();
     pausePlaybackMock.mockResolvedValue(undefined);
     seekPlaybackMock.mockReset();
@@ -449,15 +553,16 @@ describe('adjacent track transitions (PB-28)', () => {
     const first = playAdjacentTrack('next');
     const staleQueued = playAdjacentTrack('next');
     await Promise.resolve();
-    await stopCurrentPlayback();
-    const freshNext = playAdjacentTrack('next');
+    const stop = stopCurrentPlayback();
     finishFirst(2);
+    await stop;
+    const freshNext = playAdjacentTrack('next');
 
     await expect(first).resolves.toBeNull();
     await expect(staleQueued).resolves.toBeNull();
-    await expect(freshNext).resolves.toMatchObject({ id: 'second' });
+    await expect(freshNext).resolves.toMatchObject({ id: 'third' });
     expect(playTrackMock).toHaveBeenCalledTimes(2);
-    expect(usePlayerStore.getState().currentTrack?.id).toBe('second');
+    expect(usePlayerStore.getState().currentTrack?.id).toBe('third');
     expect(usePlayerStore.getState().isPlaying).toBe(true);
   });
 });

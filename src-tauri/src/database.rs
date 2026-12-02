@@ -2,11 +2,13 @@ use parking_lot::Mutex;
 use rusqlite::{params, params_from_iter, Connection, OptionalExtension, Result as SqliteResult};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 use tauri::async_runtime::spawn_blocking;
 
-use crate::file_ops::{ensure_existing_path_allowed, SharedLibraryRoots};
+use crate::file_ops::{ensure_existing_path_allowed, is_path_allowed, SharedLibraryRoots};
+use crate::library::{ensure_scan_folder_allowed, LibraryScanControl, SharedLibraryScanControl};
 
 mod aggregates;
 mod lyrics;
@@ -14,7 +16,7 @@ mod migrations;
 mod playlists;
 mod tracks;
 
-const CURRENT_SCHEMA_VERSION: i32 = 8;
+const CURRENT_SCHEMA_VERSION: i32 = 10;
 const PATH_NORMALIZATION_CLEANUP_KEY: &str = "path-normalization-cleanup-v1";
 const DB_GET_ALL_TRACKS_HARD_LIMIT: i64 = 50_000;
 
@@ -51,6 +53,8 @@ pub struct DbTrack {
     pub artist: String,
     pub album_artist: Option<String>,
     pub album: String,
+    #[serde(default)]
+    pub genres: Vec<String>,
     pub year: Option<i32>,
     pub duration: f64,
     pub file_path: String,
@@ -104,11 +108,17 @@ pub struct ScanReconcileError {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ScanReconcileRequest {
-    pub folder_path: String,
-    pub discovered_paths: Vec<String>,
+    pub reconcile_id: String,
     pub tracks: Vec<DbTrack>,
-    pub traversal_complete: bool,
     pub errors: Vec<ScanReconcileError>,
+}
+
+struct ScanReconciliation {
+    folder_path: String,
+    discovered_paths: Vec<String>,
+    tracks: Vec<DbTrack>,
+    traversal_complete: bool,
+    errors: Vec<ScanReconcileError>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -217,7 +227,7 @@ impl Database {
         }
     }
 
-    fn public_track_id(path: &str) -> String {
+    fn legacy_track_public_id(path: &str) -> String {
         let mut hasher = Sha256::new();
         hasher.update(b"tarab-track-v1\0");
         hasher.update(Self::normalize_path(path).as_bytes());
@@ -264,7 +274,7 @@ impl Database {
         let mut stmt = conn.prepare(
             "SELECT id, title, artist, album_artist, album, year, duration, file_path, has_cover_art, 
                     cover_art_hash, blurhash, date_added, play_count, last_played, rating,
-                    track_number, disc_number, file_format, bitrate, sample_rate, file_size
+                    track_number, disc_number, file_format, bitrate, sample_rate, file_size, genres
              FROM tracks 
              WHERE date_added >= ?1 
              ORDER BY date_added DESC 
@@ -283,7 +293,7 @@ impl Database {
         let mut stmt = conn.prepare(
             "SELECT id, title, artist, album_artist, album, year, duration, file_path, has_cover_art, 
                     cover_art_hash, blurhash, date_added, play_count, last_played, rating,
-                    track_number, disc_number, file_format, bitrate, sample_rate, file_size
+                    track_number, disc_number, file_format, bitrate, sample_rate, file_size, genres
              FROM tracks 
              WHERE play_count > 0
              ORDER BY play_count DESC 
@@ -506,6 +516,12 @@ fn ensure_upsert_tracks_allowed(tracks: &[DbTrack], roots: &[PathBuf]) -> Result
     Ok(())
 }
 
+fn database_file_path(path: &str) -> PathBuf {
+    #[cfg(windows)]
+    let path = path.replace('/', "\\");
+    PathBuf::from(path)
+}
+
 #[tauri::command]
 pub async fn db_get_all_tracks(
     db: tauri::State<'_, SharedDatabase>,
@@ -560,6 +576,30 @@ pub async fn db_get_track_by_public_id(
             }
             None => Ok(None),
         }
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
+pub async fn db_create_track_playback_link(
+    track_id: String,
+    db: tauri::State<'_, SharedDatabase>,
+    roots_state: tauri::State<'_, SharedLibraryRoots>,
+) -> Result<String, String> {
+    let db = db.inner().clone();
+    let roots = roots_state.read().roots.clone();
+    spawn_blocking(move || {
+        let mut tracks = db
+            .get_tracks_by_ids(std::slice::from_ref(&track_id))
+            .map_err(|error| error.to_string())?;
+        let track = tracks.pop().ok_or("Track is no longer in the library")?;
+        ensure_existing_path_allowed(Path::new(&track.file_path), &roots, "copy playback link")?;
+        let public_id = db
+            .get_or_create_public_track_id(&track_id)
+            .map_err(|error| error.to_string())?
+            .ok_or("Track is no longer in the library")?;
+        Ok(format!("tarab://open/play?id={public_id}"))
     })
     .await
     .map_err(|error| error.to_string())?
@@ -679,17 +719,70 @@ pub async fn db_reconcile_folder_scan(
     request: ScanReconcileRequest,
     db: tauri::State<'_, SharedDatabase>,
     roots_state: tauri::State<'_, SharedLibraryRoots>,
+    scan_control: tauri::State<'_, SharedLibraryScanControl>,
 ) -> Result<ScanReconcileResult, String> {
     let db = db.inner().clone();
-    let roots = roots_state.inner().read().roots.clone();
+    let roots_state = roots_state.inner().clone();
+    let scan_control = scan_control.inner().clone();
     spawn_blocking(move || {
-        ensure_existing_path_allowed(Path::new(&request.folder_path), &roots, "reconcile scan")?;
-        ensure_upsert_tracks_allowed(&request.tracks, &roots)?;
-        db.reconcile_folder_scan(request)
-            .map_err(|error| error.to_string())
+        let roots = roots_state.read();
+        reconcile_completed_scan(&db, &scan_control, &roots.roots, request)
     })
     .await
     .map_err(|error| error.to_string())?
+}
+
+pub(crate) fn reconcile_completed_scan(
+    db: &Database,
+    scan_control: &LibraryScanControl,
+    roots: &[PathBuf],
+    request: ScanReconcileRequest,
+) -> Result<ScanReconcileResult, String> {
+    let (traversal, cancelled) = scan_control.take_traversal(&request.reconcile_id)?;
+    let result = (|| {
+        let current_folder = ensure_scan_folder_allowed(&traversal.folder_path, roots)?;
+        if current_folder != traversal.canonical_folder {
+            return Err("Library scan folder changed before reconciliation".to_string());
+        }
+        ensure_upsert_tracks_allowed(&request.tracks, roots)?;
+        let traversal_complete =
+            traversal.traversal_errors.is_empty() && traversal.skipped_errors == 0;
+        let errors = traversal
+            .traversal_errors
+            .into_iter()
+            .map(|error| ScanReconcileError {
+                path: error.path,
+                code: "traversalIncomplete".to_string(),
+                message: error.message,
+                recoverable: true,
+            })
+            .chain(request.errors)
+            .collect();
+        db.reconcile_folder_scan(
+            ScanReconciliation {
+                folder_path: traversal.folder_path.clone(),
+                discovered_paths: traversal.paths,
+                tracks: request.tracks,
+                traversal_complete,
+                errors,
+            },
+            &cancelled,
+            |tx| {
+                let folder = ensure_scan_folder_allowed(&traversal.folder_path, roots)
+                    .map_err(rusqlite::Error::InvalidParameterName)?;
+                if folder != traversal.canonical_folder {
+                    return Err(rusqlite::Error::InvalidParameterName(
+                        "Library scan folder changed before reconciliation committed".into(),
+                    ));
+                }
+                scan_control
+                    .commit_reconciliation(&request.reconcile_id, || tx.commit())
+                    .map_err(rusqlite::Error::InvalidParameterName)?
+            },
+        )
+    })();
+    scan_control.finish_reconciliation(&request.reconcile_id);
+    result
 }
 
 #[tauri::command]
@@ -778,37 +871,44 @@ pub async fn db_get_library_stats(
 pub async fn db_delete_tracks(
     ids: Vec<String>,
     db: tauri::State<'_, SharedDatabase>,
+    roots_state: tauri::State<'_, SharedLibraryRoots>,
 ) -> Result<usize, String> {
     let db = db.inner().clone();
-    spawn_blocking(move || db.delete_tracks(&ids))
-        .await
-        .map_err(|e| e.to_string())?
-        .map_err(|e| e.to_string())
-}
-
-#[tauri::command]
-pub async fn db_rename_track_path(
-    old_path: String,
-    new_path: String,
-    db: tauri::State<'_, SharedDatabase>,
-) -> Result<(), String> {
-    let db = db.inner().clone();
-    spawn_blocking(move || db.rename_track_path(&old_path, &new_path))
-        .await
-        .map_err(|e| e.to_string())?
-        .map_err(|e| e.to_string())
+    let roots_state = roots_state.inner().clone();
+    spawn_blocking(move || {
+        let state = roots_state.read();
+        // Include stored grant paths so missing tracks and disconnected folders can be cleaned up.
+        let roots = state
+            .roots
+            .iter()
+            .cloned()
+            .chain(state.grant_paths().map(database_file_path))
+            .collect::<Vec<_>>();
+        db.delete_tracks_in_roots(&ids, &roots)
+            .map_err(|error| error.to_string())
+    })
+    .await
+    .map_err(|error| error.to_string())?
 }
 
 #[tauri::command]
 pub async fn db_delete_tracks_by_folder(
     folder_path: String,
     db: tauri::State<'_, SharedDatabase>,
+    roots_state: tauri::State<'_, SharedLibraryRoots>,
 ) -> Result<usize, String> {
     let db = db.inner().clone();
-    spawn_blocking(move || db.delete_tracks_by_folder(&folder_path))
-        .await
-        .map_err(|e| e.to_string())?
-        .map_err(|e| e.to_string())
+    let roots_state = roots_state.inner().clone();
+    spawn_blocking(move || {
+        let state = roots_state.read();
+        if !state.grant_paths().any(|path| path == folder_path) {
+            return Err("Select a registered library folder to remove.".to_string());
+        }
+        db.delete_tracks_by_folder(&folder_path)
+            .map_err(|error| error.to_string())
+    })
+    .await
+    .map_err(|error| error.to_string())?
 }
 
 #[cfg(test)]
@@ -860,6 +960,7 @@ mod tests {
             artist: "Artist".to_string(),
             album_artist: None,
             album: "Album".to_string(),
+            genres: Vec::new(),
             year: None,
             duration: 1.0,
             file_path: outside_file.to_string_lossy().to_string(),
@@ -895,6 +996,7 @@ mod tests {
             artist: "Artist".to_string(),
             album_artist: None,
             album: "Album".to_string(),
+            genres: Vec::new(),
             year: Some(2020),
             duration: 180.0,
             file_path: format!("/tmp/{}.mp3", id),
@@ -915,26 +1017,96 @@ mod tests {
     }
 
     #[test]
-    fn public_track_id_resolves_without_exposing_the_path() {
-        let db = test_db();
+    fn copied_playback_links_are_stable_and_specific_to_the_library() {
+        let directory = std::env::temp_dir().join(format!(
+            "tarab-playback-link-{:032x}",
+            rand::random::<u128>()
+        ));
+        let db_path = directory.join("library.db");
+        let db = Database::new(db_path.clone()).expect("create library database");
+        let another_db = Database::in_memory_for_tests().expect("independent library");
         let track = sample_track("public-link");
-        db.upsert_tracks_batch(std::slice::from_ref(&track))
-            .expect("seed track");
-        let public_id = Database::public_track_id(&track.file_path);
+        for library in [&db, &another_db] {
+            library
+                .upsert_tracks_batch(std::slice::from_ref(&track))
+                .expect("seed track");
+        }
+        let public_id = db
+            .get_or_create_public_track_id(&track.id)
+            .expect("create public id")
+            .expect("library track");
 
-        assert_eq!(public_id.len(), 64);
+        assert!(public_id.starts_with("v2-"));
+        assert_eq!(public_id.len(), 67);
         assert!(!public_id.contains("public-link"));
+        assert_ne!(
+            another_db.get_or_create_public_track_id(&track.id).unwrap(),
+            Some(public_id.clone())
+        );
+        assert!(another_db
+            .get_track_by_public_id(&public_id)
+            .unwrap()
+            .is_none());
+        assert!(db
+            .get_track_by_public_id(&Database::legacy_track_public_id(&track.file_path))
+            .unwrap()
+            .is_none());
+
+        drop(db);
+        let db = Database::new(db_path).expect("reopen library database");
+        let new_path = "/tmp/renamed-public-link.mp3";
+        db.rename_track_path(&track.file_path, new_path)
+            .expect("rename linked track");
         assert_eq!(
-            db.get_track_by_public_id(&public_id)
+            db.get_or_create_public_track_id(new_path).unwrap(),
+            Some(public_id.clone())
+        );
+        assert_eq!(
+            db.get_track_by_public_id(&public_id.to_ascii_uppercase())
                 .expect("resolve public id")
                 .expect("linked track")
-                .id,
-            track.id
+                .file_path,
+            new_path
         );
+        db.delete_tracks(&[new_path.to_string()])
+            .expect("remove linked track");
+        assert!(db.get_track_by_public_id(&public_id).unwrap().is_none());
+        assert!(db
+            .get_or_create_public_track_id(new_path)
+            .unwrap()
+            .is_none());
         assert!(db
             .get_track_by_public_id("../not-an-id")
             .expect("reject invalid public id")
             .is_none());
+        drop(db);
+        std::fs::remove_dir_all(directory).expect("clean up test library");
+    }
+
+    #[test]
+    fn playback_link_migration_preserves_existing_bookmarks() {
+        let db = Database::in_memory_for_tests().expect("create library database");
+        let track = sample_track("legacy-link");
+        db.upsert_tracks_batch(std::slice::from_ref(&track))
+            .expect("seed track");
+        db.conn.lock().execute_batch(
+            "DROP TABLE IF EXISTS track_playback_links; DELETE FROM schema_version WHERE version > 9;",
+        ).expect("prepare version nine library");
+        let bookmark = Database::legacy_track_public_id(&track.file_path);
+
+        db.run_migrations().expect("migrate playback links");
+        db.run_migrations().expect("reopen migrated database");
+
+        let public_id = db
+            .get_or_create_public_track_id(&track.id)
+            .unwrap()
+            .unwrap();
+        for id in [bookmark.to_ascii_uppercase(), public_id] {
+            assert_eq!(
+                db.get_track_by_public_id(&id).unwrap().unwrap().id,
+                track.id
+            );
+        }
     }
 
     #[test]
@@ -963,6 +1135,82 @@ mod tests {
         assert_eq!(loaded.bitrate, track.bitrate);
         assert_eq!(loaded.sample_rate, track.sample_rate);
         assert_eq!(loaded.file_size, track.file_size);
+    }
+
+    #[test]
+    fn genre_only_rescan_updates_library_metadata_and_can_clear_it() {
+        let db = test_db();
+        let mut track = sample_track("genre");
+        track.id = track.file_path.clone();
+        db.upsert_tracks_batch(std::slice::from_ref(&track))
+            .expect("seed track");
+        let rescan = |genres: Vec<String>| {
+            let mut incoming = track.clone();
+            incoming.genres = genres;
+            db.reconcile_folder_scan(
+                ScanReconciliation {
+                    folder_path: "/tmp".to_string(),
+                    discovered_paths: vec![track.file_path.clone()],
+                    tracks: vec![incoming],
+                    traversal_complete: true,
+                    errors: Vec::new(),
+                },
+                &AtomicBool::new(false),
+                |tx| tx.commit(),
+            )
+            .expect("rescan track")
+        };
+
+        let genres = vec!["Jazz".to_string(), "R&B/Soul".to_string()];
+        assert_eq!(rescan(genres.clone()).updated_count, 1);
+        assert_eq!(rescan(genres).unchanged_count, 1);
+        let stored = db.get_tracks_paginated(0, 5, "title", "asc").unwrap();
+        assert_eq!(stored[0].genres, ["Jazz", "R&B/Soul"]);
+
+        assert_eq!(rescan(Vec::new()).updated_count, 1);
+        let stored = db.get_tracks_paginated(0, 5, "title", "asc").unwrap();
+        assert!(stored[0].genres.is_empty());
+    }
+
+    #[test]
+    fn genre_migration_keeps_existing_tracks_and_clears_obsolete_playlist_error() {
+        let db = Database {
+            conn: Mutex::new(Connection::open_in_memory().expect("legacy database")),
+        };
+        {
+            let conn = db.conn.lock();
+            db.migrate_v1(&conn).expect("legacy tables");
+            db.migrate_v3(&conn).expect("legacy playlist sync state");
+            db.migrate_v7(&conn).expect("legacy album artist");
+            db.migrate_v8(&conn).expect("legacy track metadata");
+            conn.execute_batch(
+                r#"
+                CREATE TABLE schema_version (version INTEGER PRIMARY KEY);
+                INSERT INTO schema_version VALUES (8);
+                INSERT INTO tracks (id, title, artist, album, duration, file_path, date_added, play_count, rating)
+                VALUES ('legacy', 'Keep me', 'Artist', 'Album', 180, '/music/legacy.mp3', 1, 13, 4);
+                INSERT INTO playlists (id, name, playlist_type, smart_rules, created_at, updated_at, sync_error)
+                VALUES ('jazz', 'Jazz', 'smart', '[{"ByGenre":{"genre":"Jazz"}}]', 1, 1,
+                        'ByGenre rules are not supported by the current track schema.');
+                "#,
+            )
+            .expect("seed v8 database");
+        }
+
+        db.run_migrations().expect("upgrade existing database");
+        db.run_migrations().expect("reopen upgraded database");
+
+        let tracks = db.get_all_tracks().expect("read legacy track");
+        assert_eq!(tracks.len(), 1);
+        assert_eq!(tracks[0].play_count, 13);
+        assert_eq!(tracks[0].rating, Some(4));
+        assert!(tracks[0].genres.is_empty());
+        let playlist = db.get_playlist_by_id("jazz").unwrap().unwrap();
+        assert_eq!(playlist.sync_error, None);
+        assert_eq!(
+            playlist.smart_rules.as_deref(),
+            Some(r#"[{"ByGenre":{"genre":"Jazz"}}]"#)
+        );
     }
 
     fn sample_playlist(id: &str) -> DbPlaylist {
@@ -1036,6 +1284,121 @@ mod tests {
                 "a".to_string(),
                 "missing_2".to_string()
             ]
+        );
+    }
+
+    #[test]
+    fn playlist_reorder_preserves_entry_metadata_and_unavailable_references() {
+        let db = test_db();
+        db.create_playlist(&sample_playlist("reorder-playlist"))
+            .expect("create playlist");
+        db.conn
+            .lock()
+            .execute_batch(
+                "INSERT INTO playlist_tracks (
+                    playlist_id, track_id, position, added_at, snapshot_title, snapshot_artist,
+                    snapshot_album, snapshot_duration, snapshot_file_path, snapshot_has_cover_art,
+                    snapshot_cover_art_hash, snapshot_blurhash
+                ) VALUES
+                    ('reorder-playlist', 'missing', 2, 101, 'Title', 'Artist', 'Album', 123.5,
+                     '/music/missing.flac', 1, 'artwork-hash', 'blurhash'),
+                    ('reorder-playlist', 'other', 5, 202, NULL, NULL, NULL, NULL, NULL, 0, NULL, NULL);",
+            )
+            .expect("seed playlist entries with saved metadata");
+
+        assert!(db
+            .reorder_playlist_tracks(
+                "reorder-playlist",
+                &["missing".into(), "other".into()],
+                &["other".into(), "missing".into()],
+                303,
+            )
+            .expect("save new order"));
+
+        let entries = db
+            .get_playlist_track_entries("reorder-playlist")
+            .expect("read reordered entries");
+        assert_eq!(entries.len(), 2);
+        assert_eq!(
+            (entries[0].track_id.as_str(), entries[0].position),
+            ("other", 0)
+        );
+        let preserved = &entries[1];
+        assert_eq!(
+            (preserved.track_id.as_str(), preserved.position),
+            ("missing", 1)
+        );
+        assert_eq!(preserved.snapshot_title.as_deref(), Some("Title"));
+        assert_eq!(preserved.snapshot_artist.as_deref(), Some("Artist"));
+        assert_eq!(preserved.snapshot_album.as_deref(), Some("Album"));
+        assert_eq!(preserved.snapshot_duration, Some(123.5));
+        assert_eq!(
+            preserved.snapshot_file_path.as_deref(),
+            Some("/music/missing.flac")
+        );
+        assert!(preserved.snapshot_has_cover_art);
+        assert_eq!(
+            preserved.snapshot_cover_art_hash.as_deref(),
+            Some("artwork-hash")
+        );
+        assert_eq!(preserved.snapshot_blurhash.as_deref(), Some("blurhash"));
+
+        let conn = db.conn.lock();
+        let mut stmt = conn
+            .prepare(
+                "SELECT added_at FROM playlist_tracks WHERE playlist_id = 'reorder-playlist'
+             ORDER BY position",
+            )
+            .expect("prepare added date lookup");
+        let added_at = stmt
+            .query_map([], |row| row.get::<_, i64>(0))
+            .expect("read added dates")
+            .collect::<SqliteResult<Vec<_>>>()
+            .expect("collect added dates");
+        assert_eq!(added_at, [202, 101]);
+    }
+
+    #[test]
+    fn playlist_reorder_rolls_back_when_a_position_update_fails() {
+        let db = test_db();
+        db.create_playlist(&sample_playlist("reorder-playlist"))
+            .expect("create playlist");
+        db.set_playlist_tracks("reorder-playlist", &["a".into(), "b".into()], 101)
+            .expect("seed playlist entries");
+        db.conn
+            .lock()
+            .execute_batch(
+                "CREATE TRIGGER fail_second_position_update
+                 BEFORE UPDATE OF position ON playlist_tracks WHEN OLD.track_id = 'a'
+                 BEGIN SELECT RAISE(ABORT, 'position write failed'); END;",
+            )
+            .expect("configure the second update to fail");
+
+        assert!(db
+            .reorder_playlist_tracks(
+                "reorder-playlist",
+                &["a".into(), "b".into()],
+                &["b".into(), "a".into()],
+                202,
+            )
+            .is_err());
+
+        let entries = db
+            .get_playlist_track_entries("reorder-playlist")
+            .expect("read order after rollback");
+        assert_eq!(
+            entries
+                .iter()
+                .map(|entry| (entry.track_id.as_str(), entry.position))
+                .collect::<Vec<_>>(),
+            [("a", 0), ("b", 1)]
+        );
+        assert_eq!(
+            db.get_playlist_by_id("reorder-playlist")
+                .unwrap()
+                .unwrap()
+                .updated_at,
+            101
         );
     }
 
@@ -1159,6 +1522,40 @@ mod tests {
     }
 
     #[test]
+    fn library_deletion_accepts_indexed_tracks_in_a_missing_registered_folder() {
+        let db = test_db();
+        let root = std::env::temp_dir().join("tarab-unmounted-library");
+        let mut track = sample_track("saved-track-id");
+        track.file_path = root.join("Album").join("Song.mp3").display().to_string();
+        db.upsert_tracks_batch(std::slice::from_ref(&track))
+            .expect("seed cached track");
+
+        let removed = db
+            .delete_tracks_in_roots(&[track.id], &[root])
+            .expect("delete cached track");
+
+        assert_eq!(removed, 1);
+    }
+
+    #[test]
+    fn library_deletion_requires_each_cached_track_to_have_a_registered_folder() {
+        let db = test_db();
+        let root = std::env::temp_dir().join("tarab-registered-library");
+        let archived = std::env::temp_dir().join("tarab-archived-library");
+        let mut current = sample_track("current-track-id");
+        current.file_path = root.join("Current.mp3").display().to_string();
+        let mut old = sample_track("old-track-id");
+        old.file_path = archived.join("Old.mp3").display().to_string();
+        db.upsert_tracks_batch(&[current.clone(), old.clone()])
+            .expect("seed cached tracks");
+
+        let result = db.delete_tracks_in_roots(&[current.id, old.id], &[root]);
+
+        assert!(result.is_err());
+        assert_eq!(db.get_track_count().expect("track count"), 2);
+    }
+
+    #[test]
     fn deleting_tracks_by_folder_cleans_lyrics_index() {
         let db = test_db();
         let mut inside = sample_track("inside");
@@ -1218,6 +1615,32 @@ mod tests {
     }
 
     #[test]
+    fn deleting_tracks_by_folder_preserves_distinct_folder_paths() {
+        let db = test_db();
+        let base = std::env::temp_dir().join("tarab-library-folders");
+        let folder = base.join("Music");
+        let mut selected = sample_track("selected");
+        selected.file_path = folder.join("Song.mp3").display().to_string();
+        let mut other_case = sample_track("other-case");
+        other_case.file_path = base.join("music").join("Song.mp3").display().to_string();
+        let mut adjacent = sample_track("adjacent");
+        adjacent.file_path = base
+            .join("Music Backups")
+            .join("Song.mp3")
+            .display()
+            .to_string();
+        db.upsert_tracks_batch(&[selected, other_case, adjacent])
+            .expect("seed cached tracks");
+
+        let removed = db
+            .delete_tracks_by_folder(&folder.to_string_lossy())
+            .expect("delete folder");
+
+        assert_eq!(removed, 1);
+        assert_eq!(db.get_track_count().expect("track count"), 2);
+    }
+
+    #[test]
     fn reconcile_folder_scan_preserves_user_fields_and_unreadable_discovered_rows() {
         let db = test_db();
         let mut updated = sample_track("updated");
@@ -1240,18 +1663,22 @@ mod tests {
         incoming.last_played = None;
         incoming.date_added = 9999;
         let result = db
-            .reconcile_folder_scan(ScanReconcileRequest {
-                folder_path: "/tmp/folder".to_string(),
-                discovered_paths: vec![updated.file_path.clone(), unreadable.file_path.clone()],
-                tracks: vec![incoming],
-                traversal_complete: true,
-                errors: vec![ScanReconcileError {
-                    path: Some(unreadable.file_path.clone()),
-                    code: "metadataReadFailed".to_string(),
-                    message: "metadata failed".to_string(),
-                    recoverable: true,
-                }],
-            })
+            .reconcile_folder_scan(
+                ScanReconciliation {
+                    folder_path: "/tmp/folder".to_string(),
+                    discovered_paths: vec![updated.file_path.clone(), unreadable.file_path.clone()],
+                    tracks: vec![incoming],
+                    traversal_complete: true,
+                    errors: vec![ScanReconcileError {
+                        path: Some(unreadable.file_path.clone()),
+                        code: "metadataReadFailed".to_string(),
+                        message: "metadata failed".to_string(),
+                        recoverable: true,
+                    }],
+                },
+                &AtomicBool::new(false),
+                |tx| tx.commit(),
+            )
             .expect("reconcile scan");
 
         assert_eq!(result.status, "partial");
@@ -1325,13 +1752,17 @@ mod tests {
 
         let started = std::time::Instant::now();
         let result = db
-            .reconcile_folder_scan(ScanReconcileRequest {
-                folder_path: "/tmp/big".to_string(),
-                discovered_paths: discovered,
-                tracks,
-                traversal_complete: true,
-                errors: Vec::new(),
-            })
+            .reconcile_folder_scan(
+                ScanReconciliation {
+                    folder_path: "/tmp/big".to_string(),
+                    discovered_paths: discovered,
+                    tracks,
+                    traversal_complete: true,
+                    errors: Vec::new(),
+                },
+                &AtomicBool::new(false),
+                |tx| tx.commit(),
+            )
             .expect("reconcile scan");
         let elapsed = started.elapsed();
 
@@ -1353,18 +1784,22 @@ mod tests {
             .expect("seed track");
 
         let result = db
-            .reconcile_folder_scan(ScanReconcileRequest {
-                folder_path: "/tmp/folder".to_string(),
-                discovered_paths: Vec::new(),
-                tracks: Vec::new(),
-                traversal_complete: false,
-                errors: vec![ScanReconcileError {
-                    path: None,
-                    code: "traversalFailed".to_string(),
-                    message: "scan failed".to_string(),
-                    recoverable: true,
-                }],
-            })
+            .reconcile_folder_scan(
+                ScanReconciliation {
+                    folder_path: "/tmp/folder".to_string(),
+                    discovered_paths: Vec::new(),
+                    tracks: Vec::new(),
+                    traversal_complete: false,
+                    errors: vec![ScanReconcileError {
+                        path: None,
+                        code: "traversalFailed".to_string(),
+                        message: "scan failed".to_string(),
+                        recoverable: true,
+                    }],
+                },
+                &AtomicBool::new(false),
+                |tx| tx.commit(),
+            )
             .expect("reconcile incomplete scan");
 
         assert_eq!(result.status, "failed");
@@ -1391,13 +1826,17 @@ mod tests {
         added.id = "/tmp/folder/added.mp3".to_string();
         added.file_path = added.id.clone();
         let result = db
-            .reconcile_folder_scan(ScanReconcileRequest {
-                folder_path: "/tmp/folder".to_string(),
-                discovered_paths: vec![unchanged.file_path.clone(), added.file_path.clone()],
-                tracks: vec![unchanged.clone(), added.clone()],
-                traversal_complete: true,
-                errors: Vec::new(),
-            })
+            .reconcile_folder_scan(
+                ScanReconciliation {
+                    folder_path: "/tmp/folder".to_string(),
+                    discovered_paths: vec![unchanged.file_path.clone(), added.file_path.clone()],
+                    tracks: vec![unchanged.clone(), added.clone()],
+                    traversal_complete: true,
+                    errors: Vec::new(),
+                },
+                &AtomicBool::new(false),
+                |tx| tx.commit(),
+            )
             .expect("reconcile complete scan");
 
         assert_eq!(result.status, "complete");
@@ -1419,6 +1858,37 @@ mod tests {
         assert!(stored.iter().any(|track| track.id == added.id));
         assert!(stored.iter().any(|track| track.id == outside.id));
         assert!(!stored.iter().any(|track| track.id == missing.id));
+    }
+
+    #[test]
+    fn reconcile_complete_scan_preserves_files_that_appear_after_traversal() {
+        let db = test_db();
+        let folder =
+            std::env::temp_dir().join(format!("tarab-scan-{:032x}", rand::random::<u128>()));
+        std::fs::create_dir(&folder).expect("create library folder");
+        let path = folder.join("available-again.mp3");
+        let mut track = sample_track("available-again");
+        track.file_path = path.to_string_lossy().into_owned();
+        track.id = track.file_path.clone();
+        db.upsert_tracks_batch(std::slice::from_ref(&track))
+            .expect("seed cached track");
+        std::fs::write(path, b"track").expect("restore file");
+
+        let result = db.reconcile_folder_scan(
+            ScanReconciliation {
+                folder_path: folder.to_string_lossy().into_owned(),
+                discovered_paths: Vec::new(),
+                tracks: Vec::new(),
+                traversal_complete: true,
+                errors: Vec::new(),
+            },
+            &AtomicBool::new(false),
+            |tx| tx.commit(),
+        );
+        std::fs::remove_dir_all(folder).expect("remove temporary test folder");
+
+        assert_eq!(result.expect("reconcile scan").missing_count, 0);
+        assert_eq!(db.get_track_count().expect("track count"), 1);
     }
 
     #[test]

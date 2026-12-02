@@ -111,6 +111,20 @@ describe('usePlayerSessionRestore', () => {
     expect(usePlayerStore.getState().currentTrack?.id).toBe('c');
   });
 
+  it('restores the saved volume boost even when there is no saved track', async () => {
+    loadPlayerStateMock.mockResolvedValue({
+      ...session,
+      currentTrackId: null,
+      queueIds: [],
+      boosterLevel: 1.75,
+    });
+
+    render(<Harness />);
+
+    await waitFor(() => expect(markHydratedMock).toHaveBeenCalledTimes(1));
+    expect(usePlayerStore.getState().boosterLevel).toBe(1.75);
+  });
+
   it('does not restore again when the effect re-runs after a completed restore', async () => {
     dbGetTracksByIdsMock.mockResolvedValue(['a', 'b', 'c', 'd'].map(dbTrack));
     function Rerendering({ onView }: { onView: () => void }) {

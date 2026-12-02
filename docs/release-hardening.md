@@ -9,8 +9,9 @@ The current 1.0.0 proof matrix is in `docs/release-evidence-1.0.0.md`.
 | Capability | Windows | Purpose | Release stance |
 | --- | --- | --- | --- |
 | `core-main` | `main` | Main-window event listen/unlisten/emit-to routing, startup show, Windows window controls, and liquid-glass support/effect access. | Main only. Avoid `core:default` and `core:event:default`; add exact core permissions when a reviewed renderer API needs them. |
-| `core-mini` | `mini-player` | Snapshot/control events plus mini-window drag and minimize. | Mini only. No app/menu/tray/image/path/webview defaults and no direct backend/library ownership. |
-| `opener` | `main` | Reveal files in the system file manager; open the Tarab Help README link. | Main only: reveal-item plus an exact URL scope for `https://github.com/Faw47/tarab#readme`. Do not grant generic open-url/open-path access or mini-player URL access. |
+| `core-mini` | `mini-player` | The mini player uses event listeners for snapshots and native controls for drag and minimize. | Mini only. The event permissions allow listening and removing listeners. |
+| `mini-player-control` | `mini-player` webview | Send playback, seek, show-main, and snapshot-request intents. | The plugin forwards typed intents to the main window, which owns playback state. |
+| `opener` | `main` | Open the Tarab Help README link. | The sole renderer permission opens `https://github.com/Faw47/tarab#readme`. Native commands check library grants for track reveals and open the fixed Tarab data folder for playlist repair. |
 | `dialog` | `main` | Native open dialogs for library grants, playlist folders, audio, and image selection. | Main only and `dialog:allow-open` only. Library authority is created by the Rust picker command, not by a renderer path. |
 | `store` | none | Renderer store access is disabled. | Fixed main-window Rust commands own `settings.json` and `tarab-player.dat`. Mini gets snapshots from main, not persistent ownership. |
 | `deep-link` | `main` | Rust reads cold-start URLs and forwards running-instance events. | Main only with empty plugin command permissions. The custom startup command returns only URLs registered for the `tarab` scheme. |
@@ -35,10 +36,10 @@ The current invoke handler exposes these groups from `src-tauri/src/lib.rs`:
 - Library and metadata: bounded scan-path streaming, transactional reconciliation, batch metadata,
   cover art, palettes, and image data. Scan path chunks go only to the main window.
 - Lyrics: read/fetch/write/search/sync.
-- Playlists: read/create/update/delete/pin/add/remove/reorder/sync/repair/data-path. Folder playlist
+- Playlists: read/create/update/delete/pin/add/remove/reorder/sync/repair and reveal the app-owned data folder. Folder playlist
   creation, edits, and sync require an active native library grant.
 - Tag editor: read/write/batch-write/remove cover art.
-- Database: track pagination/search/stats/play stats/ratings/delete/path updates/folder deletes/smart shuffle.
+- Database: track pagination/search/stats/play stats/ratings/authorized track and folder deletes/smart shuffle.
 - Image cache and waveform cache: generate/read/stats/clear/cancel.
 - File operations: rename/move/recoverable Trash/restore/permanent delete/reveal,
   list/select/revoke native library grants, and resolve native file-open intents. Recoverable
@@ -48,17 +49,23 @@ The current invoke handler exposes these groups from `src-tauri/src/lib.rs`:
 - Desktop integration: mini window open/close/toggle, focus main, quit, native UI state, media session sync.
 - Watcher/taskbar/media controls: library path watching, Windows taskbar progress, media metadata.
 
-Release rule: main-window code may call these as needed; mini-player code should only consume main-window snapshots and send playback/control intents. The application invoke handler enforces this by rejecting every custom command from non-main windows. Do not bypass that boundary when adding commands.
+The application invoke handler restricts the commands above to the main window. The mini-player webview consumes main-window snapshots and sends typed intents through its dedicated plugin permission.
 
 ## Filesystem and IPC stance
 
 - Renderer filesystem permission is not enabled. Persistent grants are stored in the app data directory as `library-grants.json`. The Rust native picker is the only normal grant-creation path.
 - Settings and player persistence use fixed native store names. The renderer cannot select a store
-  path.
-- Renderer settings contain a display cache of granted paths. They are not an authority source. Startup replaces that cache from the native grant store.
-- File associations create opaque pending intents. **Play once** authorizes one exact file until playback opens it. **Import folder** creates a persistent native grant. **Cancel** removes the pending intent.
+  path. Each store is limited to 16 MiB. Writes sync a staged file before atomic replacement.
+- A real native quit requests a fresh session snapshot from the main window. The renderer waits
+  for its save queue before acknowledging quit. Native exit proceeds after five seconds if the
+  renderer cannot respond. A Windows exit without an acknowledgement can save the active audio
+  position for the same track in the existing session. Hide-to-tray keeps the process running.
+- Renderer settings contain a display cache of granted paths. Startup replaces that cache from the native grant store after settings hydrate.
+- File associations create opaque pending intents. **Play once** authorizes one exact file for one accepted playback request. **Import folder** displays the full folder path before granting persistent access. **Cancel** removes the pending intent. Creating and reauthorizing grants requires a folder path that can be stored as UTF-8 and excludes top-level roots and the bare home directory.
 - Drag-and-drop cannot create grants. Files outside current grants are rejected and the user must add their folder through Library settings.
 - Library watching uses `watch_library_paths`, which validates paths against native grants before it starts.
+- Rust retains the current reconciliation traversal. A rescan may remove cached entries only after
+  complete traversal and a fresh filesystem check for each missing path.
 - File reads/writes/deletes should stay behind Rust commands that validate paths against configured library roots or app-owned data locations.
 - Artwork/image reads must stay bounded by the allowed-root checks in Rust.
 - Cover-art protocol requests validate the hash and size. Cached files must be regular WebP files
@@ -66,10 +73,12 @@ Release rule: main-window code may call these as needed; mini-player code should
 - Audio decoding rejects invalid sample rates and unreasonable packet sample allocations.
 - Library watcher setup failure should report/log and degrade gracefully; it must not crash startup.
 - IPC payloads should stay typed on both sides. Avoid ad-hoc JSON blobs for new commands.
+- Native webviews only navigate to Tarab's main and mini-player documents on the configured app
+  origin. The Help menu opens the scoped README URL in the browser.
 
 ## Vendored and git dependencies
 
-- `src-tauri/vendor/tauri-plugin-media` is intentionally patched locally and wired through `[patch.crates-io]`. Preserve local safety patches when upgrading.
+- `src-tauri/vendor/tauri-plugin-media` is patched locally through `[patch.crates-io]`. Preserve the changes listed in the [vendored patch record](../src-tauri/vendor/tauri-plugin-media/PATCHES.md) when upgrading.
 - `tauri-plugin-liquid-glass` remains a git dependency but is pinned to revision `cc549cbc04fe9339266f6b740cf4437ff5e9fb9b` for reproducible builds. Review and update the revision explicitly; do not return it to a floating branch.
 - Run `cargo tree -d` before release to inspect duplicate dependency versions.
 - Run `pnpm audit:dependencies`. Its two RustSec ignores are documented in `docs/security-review.md` and must not grow without an exploitability review and removal condition.
@@ -137,12 +146,12 @@ Signing secrets are set only in the `env` of the steps that use them, and `check
 1. A `vX.Y.Z` tag must match `package.json`, `src-tauri/Cargo.toml`, and `src-tauri/tauri.conf.json`.
 2. The production JavaScript and Rust dependency audits and the full release gate run before package jobs.
 3. The packaged macOS app is mounted from the DMG. Its nested signatures, hardened-runtime flag, x86_64 and arm64 slices, static `tarab` URL registration, stapled notarization tickets, and Gatekeeper assessment are checked. The DMG signature, ticket, and Gatekeeper assessment are also checked.
-4. The macOS and Windows packaging jobs run the Rust backend tests on their native operating systems.
+4. The macOS, Windows, and Linux packaging jobs run the Rust backend tests on their native operating systems.
 5. The Windows application executable must have the expected x64 or arm64 PE machine type. The application and NSIS installer Authenticode statuses must be `Valid`, and both signatures must have trusted timestamps.
-6. Linux AppImage and Debian package architectures must match the x64 or arm64 job. The AppImage must be executable, and `dpkg-deb` must accept the Debian package.
-7. Each remote GitHub Action reference uses an immutable commit. The release-configuration check rejects mutable tags and branches.
+6. Linux AppImage and Debian package architectures must match the x64 or arm64 job. The AppImage must be executable and its icon link must resolve inside the archive. `dpkg-deb` must accept the Debian package. The release workflow starts the AppImage and the extracted Debian executable with clean profiles on a virtual display and confirms that each saves a session on close before upload.
+7. CI and release workflows pin remote GitHub Actions to full commit SHAs. CI uses read-only repository permissions and checkouts without persisted credentials. The CI JavaScript job checks the release configuration.
 8. Each installer and package is uploaded as a workflow artifact.
-9. The publish job rejects duplicate asset names, stages one flat release directory, creates and verifies `SHA256SUMS.txt`, creates GitHub build-provenance attestations, and uploads the same staged files to the GitHub release.
+9. The publish job rejects duplicate asset names, stages one flat release directory, creates and verifies `SHA256SUMS.txt`, creates GitHub build-provenance attestations, and creates a release with those files. A rerun against an existing release fails and preserves its assets.
 
 ## macOS private API
 
@@ -161,9 +170,9 @@ Signing secrets are set only in the `env` of the steps that use them, and `check
 7. If release dependencies changed, run `pnpm audit:dependencies`; record unavailable audit tooling explicitly.
 8. Test Play once, Import folder, and Cancel from a file association on each platform.
 9. Test cold-start and running-instance `tarab://open/search?q=...` links.
-10. Test a valid and unknown `tarab://open/play?id=...` opaque track link.
+10. Test valid and unknown `tarab://open/play?id=...` links. Verify Cancel preserves playback and Play starts the track named in the prompt.
 11. Verify online lyrics remain off after a pre-1.0 settings upgrade until the user opts in.
 12. Verify every release checksum and attestation after downloading the published assets.
 13. Confirm that CI compiles and tests the Rust backend on Linux, macOS, and Windows.
 
-The release-configuration check verifies version alignment, the static `tarab` desktop URL scheme, all supported audio file associations, the no-updater policy, the restricted production CSP, and immutable release-workflow action references. A macOS bundle must also contain `CFBundleURLTypes`; configuration source alone is not sufficient proof.
+The release-configuration check verifies version alignment, the static `tarab` desktop URL scheme, audio file associations, the updater policy, the production CSP, and immutable release-workflow action references. The Linux desktop entry passes file and link arguments and declares their MIME types. The macOS bundle must contain `CFBundleURLTypes`. Verify these registrations in the packaged artifacts.

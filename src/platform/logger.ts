@@ -8,12 +8,14 @@ import {
 } from '@tauri-apps/plugin-log';
 
 const SENSITIVE_KEY_RE = /(token|secret|password|api[_-]?key|access[_-]?key|auth)/i;
-const PATH_LIKE_RE = /([A-Za-z]:\\|\\\\|\/[^\s]+\/)/;
+const PATH_LIKE_RE = /([A-Za-z]:[\\/]|\\\\|\/(?:[^\s]+\/)|(?:^|[\s"'(])\/[^\s/])/;
 const REDACTED = '[redacted]';
+
+const redactDiagnostic = (message: string) => (PATH_LIKE_RE.test(message) ? REDACTED : message);
 
 export const redactLogValue = (value: unknown, key = ''): unknown => {
   if (SENSITIVE_KEY_RE.test(key)) return REDACTED;
-  if (typeof value === 'string') return PATH_LIKE_RE.test(value) ? REDACTED : value;
+  if (typeof value === 'string') return redactDiagnostic(value);
   if (Array.isArray(value)) return value.map((item) => redactLogValue(item));
   if (value && typeof value === 'object') {
     return Object.fromEntries(
@@ -40,6 +42,9 @@ const formatMeta = (meta?: Record<string, unknown>) => {
   return serialized ? ` ${serialized}` : '';
 };
 
+const formatMessage = (domain: string, message: string) =>
+  `[${redactDiagnostic(domain)}] ${redactDiagnostic(message)}`;
+
 export const formatErrorLog = (
   domain: string,
   message: string,
@@ -47,11 +52,13 @@ export const formatErrorLog = (
   meta?: Record<string, unknown>,
   includeStack = import.meta.env.DEV,
 ): string => {
-  const errorMsg = error instanceof Error ? error.message : String(error);
+  const errorMsg = redactDiagnostic(error instanceof Error ? error.message : String(error));
   const stack =
-    includeStack && error instanceof Error && error.stack ? ` | Stack: ${error.stack}` : '';
+    includeStack && error instanceof Error && error.stack
+      ? ` | Stack: ${redactDiagnostic(error.stack)}`
+      : '';
   const serializedMeta = safeStringify(meta);
-  return `[${domain}] ${message} | Error: ${errorMsg}${stack}${serializedMeta ? ` | Meta: ${serializedMeta}` : ''}`;
+  return `${formatMessage(domain, message)} | Error: ${errorMsg}${stack}${serializedMeta ? ` | Meta: ${serializedMeta}` : ''}`;
 };
 
 /**
@@ -89,18 +96,18 @@ export async function initLogger() {
  */
 export const logger = {
   info: (domain: string, message: string, meta?: Record<string, unknown>) => {
-    tauriInfo(`[${domain}] ${message}${formatMeta(meta)}`);
+    tauriInfo(`${formatMessage(domain, message)}${formatMeta(meta)}`);
   },
   warn: (domain: string, message: string, meta?: Record<string, unknown>) => {
-    tauriWarn(`[${domain}] ${message}${formatMeta(meta)}`);
+    tauriWarn(`${formatMessage(domain, message)}${formatMeta(meta)}`);
   },
   error: (domain: string, message: string, error?: unknown, meta?: Record<string, unknown>) => {
     tauriError(formatErrorLog(domain, message, error, meta));
   },
   debug: (domain: string, message: string, meta?: Record<string, unknown>) => {
-    tauriDebug(`[${domain}] ${message}${formatMeta(meta)}`);
+    tauriDebug(`${formatMessage(domain, message)}${formatMeta(meta)}`);
   },
   trace: (domain: string, message: string, meta?: Record<string, unknown>) => {
-    tauriTrace(`[${domain}] ${message}${formatMeta(meta)}`);
+    tauriTrace(`${formatMessage(domain, message)}${formatMeta(meta)}`);
   },
 };

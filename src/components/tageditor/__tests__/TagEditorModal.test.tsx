@@ -1,6 +1,13 @@
 import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { getLyricsForTrack, writeLyricsForTrack, writeTags } from '../../../lib/tauri-commands';
+import {
+  getLyricsForTrack,
+  playTrack,
+  readFullTags,
+  writeLyricsForTrack,
+  writeTags,
+} from '../../../lib/tauri-commands';
+import { usePlayerStore } from '../../../store/player-store';
 import type { Track } from '../../../types';
 import { lyricsEquivalent } from '../LyricsEditor';
 import { TagEditorModal } from '../TagEditorModal';
@@ -11,8 +18,10 @@ vi.mock('@tauri-apps/api/core', () => ({
 }));
 vi.mock('../../../hooks/useCoverArt', () => ({ useCoverArt: () => null }));
 vi.mock('../../../lib/tauri-commands', () => ({
+  getBatchMetadata: vi.fn(async () => []),
   getCoverArtData: vi.fn(async () => null),
   getLyricsForTrack: vi.fn(async () => null),
+  playTrack: vi.fn(async () => 1),
   readFullTags: vi.fn(async () => ({ filePath: '/music/a.flac', title: 'Original', artist: 'A' })),
   readImageAsBase64: vi.fn(),
   removeCoverArt: vi.fn(),
@@ -89,6 +98,29 @@ describe('TagEditorModal unsaved changes (FE-25)', () => {
     expect(onClose).toHaveBeenCalledTimes(1);
   });
 
+  it('keeps the original genre tags when another field is edited', async () => {
+    vi.mocked(readFullTags).mockResolvedValueOnce({
+      filePath: track.filePath,
+      title: track.title,
+      artist: track.artist,
+      genre: 'Rock; Jazz',
+      hasCoverArt: false,
+      fileFormat: 'FLAC',
+      durationSecs: track.duration,
+    });
+    vi.mocked(writeTags).mockResolvedValueOnce({ status: 'success' } as never);
+
+    const { title, onClose } = await renderEditor();
+    fireEvent.change(title, { target: { value: 'Edited' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Save Changes' }));
+    await waitFor(() => expect(onClose).toHaveBeenCalledTimes(1));
+
+    const updates = vi.mocked(writeTags).mock.lastCall?.[1];
+    expect(updates?.title).toBe('Edited');
+    expect(updates?.genre).toBeUndefined();
+    expect(updates?.clearFields).not.toContain('genre');
+  });
+
   it('marks Escape handled so the full player under it stays open', async () => {
     const { title } = await renderEditor();
     const event = new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true });
@@ -159,12 +191,33 @@ describe('lyricsEquivalent', () => {
   });
 });
 
+it('enables timing controls when the lyrics editor starts its track', async () => {
+  const previous = usePlayerStore.getState();
+  usePlayerStore.setState({
+    currentTrack: { ...track, id: 'other', filePath: '/music/other.flac' },
+  });
+  try {
+    renderLyricsTab();
+    const play = await screen.findByRole('button', { name: 'Play' });
+    expect(screen.getByRole('slider', { name: 'Seek position' })).toBeDisabled();
+
+    fireEvent.click(play);
+
+    expect(await screen.findByRole('button', { name: 'Pause' })).toBeInTheDocument();
+    expect(screen.getByRole('slider', { name: 'Seek position' })).toBeEnabled();
+    expect(playTrack).toHaveBeenCalledWith(track.filePath, undefined);
+    expect(usePlayerStore.getState().currentTrack?.id).toBe(track.id);
+  } finally {
+    usePlayerStore.setState(previous, true);
+  }
+});
+
 describe('LRC text view direction (FE-22 review)', () => {
   it('keeps timestamped lines left to right', async () => {
     const { LyricsEditor } = await import('../LyricsEditor');
     render(
       <LyricsEditor
-        trackPath="/music/a.flac"
+        track={track}
         lyricsContent="[00:12.00] يا حبيبي"
         onChange={vi.fn()}
         onSave={vi.fn()}

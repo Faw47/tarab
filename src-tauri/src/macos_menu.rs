@@ -5,7 +5,7 @@ use tauri::{
 };
 
 #[cfg(target_os = "macos")]
-use crate::desktop_integration::DesktopMenuHandles;
+use crate::desktop_integration::{DesktopMenuHandles, MACOS_MENU_QUIT_ID};
 
 /// Builds the macOS menu bar. Returns its playback items so native UI state updates (Play or
 /// Pause label, enabled state) reach the menu that is actually installed.
@@ -27,7 +27,7 @@ pub fn build_menu(app: &App<Wry>) -> tauri::Result<DesktopMenuHandles> {
         .hide_others()
         .separator()
         .item(
-            &MenuItemBuilder::with_id("quit", format!("Quit {}", app_name))
+            &MenuItemBuilder::with_id(MACOS_MENU_QUIT_ID, format!("Quit {}", app_name))
                 .accelerator("Cmd+Q")
                 .build(app)?,
         )
@@ -142,9 +142,11 @@ pub fn build_menu(app: &App<Wry>) -> tauri::Result<DesktopMenuHandles> {
 
     app.on_menu_event(move |app, event| {
         let id = event.id().as_ref();
-        if id == "quit" {
-            let _ = app.emit_to("main", "menu-quit", ());
-        } else if let Some(action) = id.strip_prefix("playback.") {
+        if id == MACOS_MENU_QUIT_ID {
+            // The desktop integration handler routes every Quit item through the app exit event.
+            return;
+        }
+        if let Some(action) = id.strip_prefix("playback.") {
             let payload = match action {
                 "toggle" => "toggle-play",
                 "previous" => "previous",

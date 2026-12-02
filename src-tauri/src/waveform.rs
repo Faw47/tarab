@@ -1,10 +1,9 @@
 use parking_lot::RwLock;
-use rodio::{Decoder, Source};
+use rodio::Source;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
-use std::fs::{self, File};
-use std::io::BufReader;
-use std::path::PathBuf;
+use std::fs;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use crate::database::get_cache_dir;
@@ -104,19 +103,12 @@ impl WaveformGenerator {
 
     /// Extract waveform peaks from audio file
     fn extract_waveform(&self, file_path: &str) -> Result<WaveformData, String> {
-        let file = File::open(file_path).map_err(|e| format!("Failed to open file: {}", e))?;
-
-        let reader = BufReader::with_capacity(256 * 1024, file);
-        let source = Decoder::new(reader).map_err(|e| format!("Failed to decode: {}", e))?;
+        let (source, duration) = crate::audio::open_waveform_source(Path::new(file_path))?;
 
         let sample_rate = source.sample_rate();
         let channel_count = source.channels();
         let samples_per_chunk = waveform_chunk_size(sample_rate, channel_count)?;
         let channels = channel_count as usize;
-        let duration = source
-            .total_duration()
-            .map(|d| d.as_secs_f64())
-            .unwrap_or(0.0);
 
         // Each chunk contains at least one interleaved frame, even at low sample rates.
         let mut peaks: Vec<f32> = Vec::new();
@@ -126,9 +118,7 @@ impl WaveformGenerator {
 
         // Process samples
         for sample in source {
-            // Convert to float and normalize
-            let normalized = (sample as f32) / (i16::MAX as f32);
-            chunk.push(normalized.abs());
+            chunk.push(sample.abs());
             sample_count += 1;
 
             if chunk.len() >= samples_per_chunk {

@@ -37,8 +37,10 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y \
+            pkg-config \
+            libasound2-dev \
             libwebkit2gtk-4.1-dev \
-            libappindicator3-dev \
+            libayatana-appindicator3-dev \
             librsvg2-dev \
             patchelf
 
@@ -232,6 +234,25 @@ jobs:
       - name: Test Rust backend on Windows
         run: cargo test --manifest-path src-tauri/Cargo.toml --target ${{ matrix.target }}
 
+      - name: Test file moves over an SMB share
+        if: matrix.arch == 'x64'
+        shell: pwsh
+        run: |
+          $name = 'TarabCi-' + [guid]::NewGuid().ToString('N')
+          $folder = New-Item -ItemType Directory -Path (Join-Path $env:RUNNER_TEMP $name)
+          $share = $null
+          try {
+            Start-Service LanmanServer
+            $account = [Security.Principal.WindowsIdentity]::GetCurrent().Name
+            $share = New-SmbShare -Name $name -Path $folder.FullName -FullAccess $account
+            $env:TARAB_NETWORK_TEST_ROOT = "\\localhost\$name"
+            cargo test --locked --manifest-path src-tauri/Cargo.toml --target x86_64-pc-windows-msvc --lib network_drive_moves_never_replace_existing_files -- --ignored
+            if ($LASTEXITCODE -ne 0) { throw 'The SMB move and collision test failed.' }
+          } finally {
+            if ($share) { Remove-SmbShare -Name $name -Force }
+            Remove-Item -LiteralPath $folder.FullName -Recurse -Force
+          }
+
       - name: Import Windows signing certificate
         shell: pwsh
         env:
@@ -310,18 +331,28 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y \
+            pkg-config \
+            libasound2-dev \
             libwebkit2gtk-4.1-dev \
-            libappindicator3-dev \
+            libayatana-appindicator3-dev \
             librsvg2-dev \
-            patchelf
+            patchelf \
+            dbus-x11 \
+            x11-utils \
+            xauth \
+            xdg-utils \
+            xvfb
 
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
 
+      - name: Test Rust backend on Linux
+        run: cargo test --locked --manifest-path src-tauri/Cargo.toml
+
       - name: Build AppImage and Debian package
         run: pnpm tauri build --bundles appimage,deb
 
-      - name: Verify Linux package architecture
+      - name: Repair AppImage icon and verify Linux packages
         shell: bash
         run: |
           appimage_path="$(find src-tauri/target/release/bundle/appimage -maxdepth 1 -name '*.AppImage' -print -quit)"
@@ -329,6 +360,7 @@ jobs:
           test -n "$appimage_path"
           test -n "$deb_path"
           test -x "$appimage_path"
+          bash scripts/repair-appimage-icon.sh "$appimage_path"
           case "${{ matrix.arch }}" in
             x64)
               file "$appimage_path" | grep -Eq 'x86-64|x86_64'
@@ -343,6 +375,18 @@ jobs:
               ;;
           esac
           dpkg-deb --info "$deb_path" >/dev/null
+          deb_dependencies="$(dpkg-deb --field "$deb_path" Depends)"
+          for dependency in libasound2 xdg-utils; do
+            grep -Eq "(^|,[[:space:]]*)${dependency}([[:space:]]|,|$)" <<< "$deb_dependencies"
+          done
+
+          deb_root="$(mktemp -d)"
+          trap 'rm -rf -- "$deb_root"' EXIT
+          dpkg-deb -x "$deb_path" "$deb_root"
+          for executable in "$appimage_path" "$deb_root/usr/bin/TARAB"; do
+            dbus-run-session -- xvfb-run -a -s '-screen 0 1280x900x24' \
+              python3 scripts/smoke-linux-package.py "$executable"
+          done
 
       - uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
         with:
@@ -387,8 +431,4 @@ jobs:
         shell: bash
         run: |
           mapfile -d '' assets < <(find release-assets -maxdepth 1 -type f -print0 | sort -z)
-          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
-            gh release upload "$GITHUB_REF_NAME" "${assets[@]}" --clobber
-          else
-            gh release create "$GITHUB_REF_NAME" "${assets[@]}" --verify-tag --generate-notes --title "Tarab $GITHUB_REF_NAME"
-          fi
+          gh release create "$GITHUB_REF_NAME" "${assets[@]}" --verify-tag --generate-notes --title "Tarab $GITHUB_REF_NAME"

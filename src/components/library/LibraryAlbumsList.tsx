@@ -203,6 +203,7 @@ export const LibraryAlbumsList = memo(function LibraryAlbumsList({
 
       <VirtualizedList
         items={albums}
+        containerProps={{ 'aria-label': 'Library albums' }}
         itemHeight={ALBUM_ROW_HEIGHT}
         overscan={8}
         className="relative h-full overflow-y-auto overflow-x-hidden custom-scrollbar pt-2"

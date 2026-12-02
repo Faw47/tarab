@@ -3,6 +3,7 @@ import { cleanup } from '@testing-library/react';
 import { afterEach, vi } from 'vitest';
 
 vi.mock('../platform/tauri-zustand-storage', () => ({
+  subscribeToSettingsSaveFailure: () => () => undefined,
   createTauriZustandStorage: () => ({
     getItem: async () => null,
     setItem: async () => undefined,

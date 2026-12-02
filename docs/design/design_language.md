@@ -210,6 +210,11 @@ Mini window:
 - Controlled by main window state
 - Can request and receive playback snapshot immediately on open
 
+The collapsed in-app player uses separate focusable buttons for expanding and toggling
+playback. The playback control appears on hover or keyboard focus.
+
+An empty queue offers **Browse Library** and hides its playback progress indicator.
+
 Selection toolbar entrance:
 
 - Preferred motion: short vertical rise with fade using the 180 ms standard token.
@@ -250,6 +255,9 @@ Full-player seek:
 - Keep the visible rail at 2 px and the pointer target at least 20 px.
 - Reveal the rail, knob, and time tooltip on hover, focus, or drag.
 - Clamp the dot, knob, and tooltip within the card corners.
+
+In **Settings → Playback**, label the rate control **Speed and pitch** and show its current multiplier.
+Show **Volume boost** as Off at normal gain and as a percentage increase when active.
 
 Playback recovery:
 

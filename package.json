@@ -32,7 +32,7 @@
     "check": "biome check --write .",
     "check:ci": "biome check .",
     "verify:release-config": "node scripts/check-release-config.mjs",
-    "verify:release": "pnpm verify && pnpm build:storybook && pnpm knip && pnpm verify:release-config && cargo fmt --manifest-path src-tauri/Cargo.toml --all -- --check && cargo test --manifest-path src-tauri/Cargo.toml && cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets --all-features -- -D warnings",
+    "verify:release": "pnpm verify && pnpm build:storybook && pnpm knip && pnpm verify:release-config && cargo fmt --manifest-path src-tauri/Cargo.toml --all -- --check && cargo test --locked --manifest-path src-tauri/Cargo.toml && cargo clippy --locked --manifest-path src-tauri/Cargo.toml --all-targets --all-features -- -D warnings",
     "build:app": "pnpm tauri build",
     "open:app": "open src-tauri/target/release/bundle/macos/Tarab.app",
     "clean": "node scripts/clean.mjs",
@@ -85,7 +85,7 @@
     "tailwind-merge": "^3.4.1",
     "three": "^0.170.0",
     "ts-pattern": "^5.9.0",
-    "zod": "^4.3.6",
+    "zod": "^4.6.6",
     "zustand": "^5.0.9"
   },
   "devDependencies": {

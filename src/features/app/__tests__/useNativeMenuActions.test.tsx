@@ -86,14 +86,12 @@ describe('native menu actions', () => {
 
   it('authorizes only the project Help URL from the main window', () => {
     expect(openerCapability.windows).toEqual(['main']);
-    const urlPermission = openerCapability.permissions.find(
-      (permission) =>
-        typeof permission === 'object' && permission.identifier === 'opener:allow-open-url',
-    );
-    expect(urlPermission).toEqual({
-      identifier: 'opener:allow-open-url',
-      allow: [{ url: 'https://github.com/Faw47/tarab#readme' }],
-    });
+    expect(openerCapability.permissions).toEqual([
+      {
+        identifier: 'opener:allow-open-url',
+        allow: [{ url: 'https://github.com/Faw47/tarab#readme' }],
+      },
+    ]);
   });
 
   it('opens the README from the native Help menu', async () => {

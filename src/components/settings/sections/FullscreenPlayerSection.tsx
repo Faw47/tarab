@@ -49,7 +49,7 @@ export const FullscreenPlayerSection = memo(function FullscreenPlayerSection() {
             max={100}
             step={1}
             value={fullscreenLyricSize}
-            valueLabel={`${fullscreenLyricSize}px`}
+            valueLabel={`${fullscreenLyricSize} / 100`}
             onChange={setFullscreenLyricSize}
           />
         }

@@ -2,6 +2,7 @@ import { invoke as originalInvoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { ipcBatchLimit } from './ipc-concurrency';
 import { Perf } from './performance';
+import { awaitPlaybackStart } from './playback-start-error';
 
 const invoke = <T>(cmd: string, args?: unknown): Promise<T> => {
   return Perf.measureIPC(cmd, args, originalInvoke);
@@ -25,15 +26,18 @@ export const desktopShouldStartMinimized = (): Promise<boolean> =>
 
 // Audio playback commands
 export const playTrack = async (filePath: string, startPos?: number): Promise<number> => {
-  return invoke('play_track', { filePath, startPos });
+  return awaitPlaybackStart(invoke('play_track', { filePath, startPos }));
 };
 
 export const crossfadeToTrack = async (
   filePath: string,
   durationSecs: number,
+  expectedGeneration: number,
   startPos?: number,
-): Promise<number> => {
-  return invoke('crossfade_to_track', { filePath, startPos, durationSecs });
+): Promise<number | null> => {
+  return awaitPlaybackStart(
+    invoke('crossfade_to_track', { filePath, startPos, durationSecs, expectedGeneration }),
+  );
 };
 
 /** Queue-decoded next file on the current Sink for gapless playback (no crossfade). */
@@ -49,12 +53,15 @@ export const resumePlayback = async (): Promise<void> => {
   return invoke('resume_playback');
 };
 
-export const stopPlayback = async (): Promise<void> => {
+export const stopPlayback = async (): Promise<number> => {
   return invoke('stop_playback');
 };
 
-export const seekPlayback = async (positionSecs: number): Promise<void> => {
-  return invoke('seek_playback', { positionSecs });
+export const seekPlayback = async (
+  positionSecs: number,
+  expectedFilePath?: string,
+): Promise<void> => {
+  return invoke('seek_playback', { positionSecs, expectedFilePath });
 };
 
 export const getPlaybackPosition = async (): Promise<number> => {
@@ -103,6 +110,7 @@ export interface PlaybackSessionPayload {
   currentTime: number;
   playbackSpeed: number;
   volume: number;
+  boosterLevel?: number;
   wasPlaying: boolean;
   shuffleEnabled: boolean;
   loopMode: string;
@@ -263,6 +271,7 @@ export interface ScanTraversalError {
 
 export interface LibraryScanResult {
   paths: string[];
+  reconcileId: string | null;
   traversalErrors: ScanTraversalError[];
   /** Traversal errors beyond the reported ones. */
   skippedErrorCount: number;
@@ -270,15 +279,16 @@ export interface LibraryScanResult {
 
 interface LibraryScanStreamSummary {
   scanId: string;
+  reconcileId: string | null;
   pathCount: number;
   traversalErrors: ScanTraversalError[];
   skippedErrorCount: number;
 }
 
 const streamLibraryScan = async (
-  runScan: (scanId: string) => Promise<LibraryScanStreamSummary>,
+  scanId: string,
+  runScan: () => Promise<LibraryScanStreamSummary>,
 ): Promise<LibraryScanResult> => {
-  const scanId = crypto.randomUUID();
   const paths: string[] = [];
   let expectedCount: number | null = null;
   let resolveComplete: (() => void) | null = null;
@@ -291,22 +301,31 @@ const streamLibraryScan = async (
     }
   });
   try {
-    const summary = await runScan(scanId);
+    const summary = await runScan();
     if (summary.scanId !== scanId) {
       throw new Error('Library scan stream returned an invalid scan identifier.');
     }
     expectedCount = summary.pathCount;
     if (paths.length < expectedCount) {
-      await new Promise<void>((resolve, reject) => {
-        resolveComplete = resolve;
-        window.setTimeout(() => reject(new Error('Library scan path stream timed out.')), 5_000);
-      });
+      let timeoutId: number | undefined;
+      try {
+        await new Promise<void>((resolve, reject) => {
+          resolveComplete = resolve;
+          timeoutId = window.setTimeout(
+            () => reject(new Error('Library scan path stream timed out.')),
+            5_000,
+          );
+        });
+      } finally {
+        window.clearTimeout(timeoutId);
+      }
     }
     if (summary.pathCount !== paths.length) {
       throw new Error('Library scan stream did not deliver the expected number of paths.');
     }
     return {
       paths,
+      reconcileId: summary.reconcileId ?? null,
       traversalErrors: summary.traversalErrors ?? [],
       skippedErrorCount: summary.skippedErrorCount ?? 0,
     };
@@ -318,30 +337,37 @@ const streamLibraryScan = async (
 export const scanLibrary = async (
   folderPath: string,
   followLinks?: boolean,
-): Promise<LibraryScanResult> =>
-  streamLibraryScan((scanId) =>
-    invoke('scan_library', {
+  reconciliation?: { scanId: string; signal: AbortSignal },
+): Promise<LibraryScanResult> => {
+  const scanId = reconciliation?.scanId ?? crypto.randomUUID();
+  return streamLibraryScan(scanId, () => {
+    reconciliation?.signal.throwIfAborted();
+    return invoke('scan_library', {
       scanId,
       folderPath,
       followLinks,
-    }),
-  );
+      forReconciliation: reconciliation !== undefined,
+    });
+  });
+};
 
-export const cancelLibraryScan = async (): Promise<void> => {
-  return invoke('cancel_library_scan');
+export const cancelLibraryScan = async (scanId?: string): Promise<void> => {
+  return invoke('cancel_library_scan', { scanId });
 };
 
 export const scanLibraryParallel = async (
   folderPath: string,
   followLinks?: boolean,
-): Promise<LibraryScanResult> =>
-  streamLibraryScan((scanId) =>
+): Promise<LibraryScanResult> => {
+  const scanId = crypto.randomUUID();
+  return streamLibraryScan(scanId, () =>
     invoke('scan_library_parallel', {
       scanId,
       folderPath,
       followLinks,
     }),
   );
+};
 
 export const getTrackMetadata = async (filePath: string): Promise<TrackMetadata> => {
   return invoke('get_track_metadata', { filePath });
@@ -387,6 +413,7 @@ export interface BatchTrackMetadata {
   artist: string;
   album_artist?: string | null;
   album: string;
+  genres: string[];
   year: number | null;
   track_number: number | null;
   disc_number: number | null;
@@ -406,6 +433,7 @@ export interface BatchTrackMetadataWithArt {
   artist: string;
   album_artist?: string | null;
   album: string;
+  genres: string[];
   year: number | null;
   track_number: number | null;
   disc_number: number | null;
@@ -553,7 +581,7 @@ export const deletePlaylist = async (playlistId: string): Promise<void> => {
 export const addTracksToPlaylist = async (
   playlistId: string,
   trackIds: string[],
-  mutationId: string = crypto.randomUUID(),
+  mutationId: string,
 ): Promise<PlaylistDetail> => {
   return invoke('add_tracks_to_playlist', { playlistId, trackIds, mutationId });
 };
@@ -561,8 +589,9 @@ export const addTracksToPlaylist = async (
 export const removeTracksFromPlaylist = async (
   playlistId: string,
   trackIds: string[],
+  mutationId: string,
 ): Promise<PlaylistDetail> => {
-  return invoke('remove_tracks_from_playlist', { playlistId, trackIds });
+  return invoke('remove_tracks_from_playlist', { playlistId, trackIds, mutationId });
 };
 
 export const relinkPlaylistTrack = async (
@@ -575,10 +604,11 @@ export const relinkPlaylistTrack = async (
 
 export const reorderPlaylistTracks = async (
   playlistId: string,
+  expectedTrackIds: string[],
   trackIds: string[],
-  mutationId: string = crypto.randomUUID(),
+  mutationId: string,
 ): Promise<PlaylistDetail> => {
-  return invoke('reorder_playlist_tracks', { playlistId, trackIds, mutationId });
+  return invoke('reorder_playlist_tracks', { playlistId, expectedTrackIds, trackIds, mutationId });
 };
 
 export const syncPlaylist = async (playlistId: string): Promise<PlaylistDetail> => {
@@ -593,8 +623,8 @@ export const resetPlaylistsData = async (): Promise<void> => {
   return invoke('reset_playlists_data');
 };
 
-export const getPlaylistsDataPath = async (): Promise<string> => {
-  return invoke('get_playlists_data_path');
+export const openPlaylistsDataFolder = async (): Promise<void> => {
+  return invoke('open_playlists_data_folder');
 };
 
 // Tag editor commands
@@ -638,6 +668,7 @@ export interface DbTrack {
   artist: string;
   albumArtist?: string | null;
   album: string;
+  genres?: string[];
   year: number | null;
   trackNumber?: number | null;
   discNumber?: number | null;
@@ -677,10 +708,8 @@ export interface ScanReconcileError {
 }
 
 export interface ScanReconcileRequest {
-  folderPath: string;
-  discoveredPaths: string[];
+  reconcileId: string;
   tracks: DbTrack[];
-  traversalComplete: boolean;
   errors: ScanReconcileError[];
 }
 
@@ -739,6 +768,10 @@ export const dbGetTrackByPublicId = async (publicId: string): Promise<DbTrack | 
   return invoke('db_get_track_by_public_id', { publicId });
 };
 
+export const dbCreateTrackPlaybackLink = async (trackId: string): Promise<string> => {
+  return invoke('db_create_track_playback_link', { trackId });
+};
+
 export const getInitialDeepLinks = async (): Promise<string[]> => {
   return invoke('get_initial_deep_links');
 };
@@ -746,7 +779,7 @@ export const getInitialDeepLinks = async (): Promise<string[]> => {
 export interface LaunchFileIntent {
   id: string;
   displayName: string;
-  folderName: string;
+  folderPath: string;
 }
 
 export interface ResolvedLaunchFileIntent {
@@ -855,10 +888,6 @@ export const dbDeleteTracks = async (ids: string[]): Promise<number> => {
   return invoke('db_delete_tracks', { ids });
 };
 
-export const dbRenameTrackPath = async (oldPath: string, newPath: string): Promise<void> => {
-  return invoke('db_rename_track_path', { oldPath, newPath });
-};
-
 export const dbDeleteTracksByFolder = async (folderPath: string): Promise<number> => {
   return invoke('db_delete_tracks_by_folder', { folderPath });
 };
@@ -958,8 +987,8 @@ export const desktopFocusMainWindow = async (): Promise<void> => {
   return invoke('desktop_focus_main_window');
 };
 
-export const desktopQuitApplication = async (): Promise<void> => {
-  return invoke('desktop_quit_application');
+export const desktopQuitApplication = async (sessionSaved: boolean): Promise<void> => {
+  return invoke('desktop_quit_application', { sessionSaved });
 };
 
 export const desktopSetNativeUiState = async (payload: DesktopNativeUiState): Promise<void> => {

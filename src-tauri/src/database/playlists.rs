@@ -1,4 +1,5 @@
 use super::*;
+use std::collections::HashSet;
 
 impl Database {
     // ========== Playlist Operations ==========
@@ -149,7 +150,7 @@ impl Database {
                 snapshot_blurhash
             FROM playlist_tracks
             WHERE playlist_id = ?1
-            ORDER BY position ASC
+            ORDER BY position ASC, track_id ASC
             "#,
         )?;
 
@@ -297,6 +298,54 @@ impl Database {
         )?;
         tx.commit()?;
         Ok(())
+    }
+
+    pub fn reorder_playlist_tracks(
+        &self,
+        playlist_id: &str,
+        expected_track_ids: &[String],
+        track_ids: &[String],
+        updated_at: i64,
+    ) -> SqliteResult<bool> {
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction()?;
+        let current_order = {
+            let mut stmt = tx.prepare_cached(
+                "SELECT track_id FROM playlist_tracks WHERE playlist_id = ?1
+                 ORDER BY position ASC, track_id ASC",
+            )?;
+            let order = stmt
+                .query_map([playlist_id], |row| row.get::<_, String>(0))?
+                .collect::<SqliteResult<Vec<_>>>()?;
+            order
+        };
+
+        if current_order != expected_track_ids || track_ids.len() != current_order.len() {
+            return Ok(false);
+        }
+        if current_order == track_ids {
+            return Ok(true);
+        }
+        let mut remaining: HashSet<_> = current_order.iter().collect();
+        if track_ids.iter().any(|id| !remaining.remove(id)) {
+            return Ok(false);
+        }
+
+        {
+            let mut stmt = tx.prepare_cached(
+                "UPDATE playlist_tracks SET position = ?3
+                 WHERE playlist_id = ?1 AND track_id = ?2 AND position <> ?3",
+            )?;
+            for (position, track_id) in track_ids.iter().enumerate() {
+                stmt.execute(params![playlist_id, track_id, position as i64])?;
+            }
+        }
+        tx.execute(
+            "UPDATE playlists SET updated_at = ?2 WHERE id = ?1",
+            params![playlist_id, updated_at],
+        )?;
+        tx.commit()?;
+        Ok(true)
     }
 
     pub fn add_tracks_to_playlist(

@@ -1,9 +1,15 @@
 use super::*;
+use rand::{rngs::OsRng, RngCore};
 
 pub(super) const TRACK_PATHS_FIRST_SQL: &str =
     "SELECT id, file_path FROM tracks ORDER BY id ASC LIMIT ?1";
 pub(super) const TRACK_PATHS_AFTER_SQL: &str =
     "SELECT id, file_path FROM tracks WHERE id > ?1 ORDER BY id ASC LIMIT ?2";
+
+fn serialize_track_genres(genres: &[String]) -> SqliteResult<String> {
+    serde_json::to_string(genres)
+        .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))
+}
 
 impl Database {
     pub fn upsert_tracks_batch(&self, tracks: &[DbTrack]) -> SqliteResult<usize> {
@@ -15,9 +21,9 @@ impl Database {
                 r#"
                 INSERT INTO tracks (id, title, artist, album_artist, album, year, duration, file_path, 
                                    has_cover_art, cover_art_hash, blurhash, date_added, play_count, last_played, rating,
-                                   track_number, disc_number, file_format, bitrate, sample_rate, file_size)
+                                   track_number, disc_number, file_format, bitrate, sample_rate, file_size, genres)
                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15,
-                        ?16, ?17, ?18, ?19, ?20, ?21)
+                        ?16, ?17, ?18, ?19, ?20, ?21, ?22)
                 ON CONFLICT(file_path) DO UPDATE SET
                     id = excluded.id,
                     title = excluded.title,
@@ -34,7 +40,8 @@ impl Database {
                     file_format = excluded.file_format,
                     bitrate = excluded.bitrate,
                     sample_rate = excluded.sample_rate,
-                    file_size = excluded.file_size
+                    file_size = excluded.file_size,
+                    genres = excluded.genres
                 "#,
             )?;
 
@@ -65,6 +72,7 @@ impl Database {
                     track.bitrate,
                     track.sample_rate,
                     track.file_size,
+                    serialize_track_genres(&track.genres)?,
                 ])?;
             }
         }
@@ -78,6 +86,7 @@ impl Database {
             && existing.artist == incoming.artist
             && existing.album_artist == incoming.album_artist
             && existing.album == incoming.album
+            && existing.genres == incoming.genres
             && existing.year == incoming.year
             && (existing.duration - incoming.duration).abs() < 0.001
             && existing.has_cover_art == incoming.has_cover_art
@@ -91,14 +100,27 @@ impl Database {
             && existing.file_size == incoming.file_size
     }
 
-    pub fn reconcile_folder_scan(
+    pub(super) fn reconcile_folder_scan(
         &self,
-        request: ScanReconcileRequest,
+        request: ScanReconciliation,
+        cancelled: &AtomicBool,
+        commit: impl FnOnce(rusqlite::Transaction<'_>) -> SqliteResult<()>,
+    ) -> Result<ScanReconcileResult, String> {
+        self.reconcile_folder_scan_transaction(request, cancelled, commit)
+            .map_err(|error| error.to_string())
+    }
+
+    fn reconcile_folder_scan_transaction(
+        &self,
+        request: ScanReconciliation,
+        cancelled: &AtomicBool,
+        commit: impl FnOnce(rusqlite::Transaction<'_>) -> SqliteResult<()>,
     ) -> SqliteResult<ScanReconcileResult> {
         use std::collections::{HashMap, HashSet};
+        use std::sync::atomic::Ordering;
 
         let normalized_folder = Self::normalize_path(&request.folder_path);
-        let trimmed = normalized_folder.trim().trim_end_matches('/');
+        let trimmed = normalized_folder.trim_end_matches('/');
         if trimmed.is_empty()
             || matches!(trimmed, "." | "..")
             || Path::new(&normalized_folder).parent().is_none()
@@ -114,13 +136,22 @@ impl Database {
             .replace('_', "\\_");
         let like_pattern = format!("{}%", escaped_prefix);
 
+        let check_cancelled = || {
+            if cancelled.load(Ordering::Relaxed) {
+                return Err(rusqlite::Error::InvalidParameterName(
+                    "Library scan cancelled before reconciliation committed".to_string(),
+                ));
+            }
+            Ok(())
+        };
         let mut conn = self.conn.lock();
+        check_cancelled()?;
         let tx = conn.transaction()?;
         let existing = {
             let mut stmt = tx.prepare(
                 "SELECT id, title, artist, album_artist, album, year, duration, file_path,
-                        has_cover_art, cover_art_hash, blurhash, date_added, play_count, last_played, rating
-                        ,track_number, disc_number, file_format, bitrate, sample_rate, file_size
+                        has_cover_art, cover_art_hash, blurhash, date_added, play_count, last_played, rating,
+                        track_number, disc_number, file_format, bitrate, sample_rate, file_size, genres
                  FROM tracks
                  WHERE file_path = ?1 OR file_path LIKE ?2 ESCAPE '\\'",
             )?;
@@ -134,6 +165,7 @@ impl Database {
         };
         let existing_by_path: HashMap<String, DbTrack> = existing
             .into_iter()
+            .filter(|track| track.file_path.starts_with(&folder_prefix))
             .map(|track| (track.file_path.clone(), track))
             .collect();
         let discovered: HashSet<String> = request
@@ -151,9 +183,9 @@ impl Database {
                 r#"
                 INSERT INTO tracks (id, title, artist, album_artist, album, year, duration, file_path,
                                    has_cover_art, cover_art_hash, blurhash, date_added, play_count, last_played, rating,
-                                   track_number, disc_number, file_format, bitrate, sample_rate, file_size)
+                                   track_number, disc_number, file_format, bitrate, sample_rate, file_size, genres)
                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15,
-                        ?16, ?17, ?18, ?19, ?20, ?21)
+                        ?16, ?17, ?18, ?19, ?20, ?21, ?22)
                 ON CONFLICT(file_path) DO UPDATE SET
                     id = excluded.id,
                     title = excluded.title,
@@ -170,13 +202,22 @@ impl Database {
                     file_format = excluded.file_format,
                     bitrate = excluded.bitrate,
                     sample_rate = excluded.sample_rate,
-                    file_size = excluded.file_size
+                    file_size = excluded.file_size,
+                    genres = excluded.genres
                 "#,
             )?;
 
             for track in &request.tracks {
+                check_cancelled()?;
                 let normalized_id = Self::normalize_path(&track.id);
                 let normalized_file_path = Self::normalize_path(&track.file_path);
+                if normalized_id != normalized_file_path
+                    || !discovered.contains(&normalized_file_path)
+                {
+                    return Err(rusqlite::Error::InvalidParameterName(
+                        "Track does not match a file discovered by this library scan".to_string(),
+                    ));
+                }
                 incoming_paths.insert(normalized_file_path.clone());
                 match existing_by_path.get(&normalized_file_path) {
                     Some(existing) if Self::metadata_matches(existing, track) => {
@@ -207,6 +248,7 @@ impl Database {
                     track.bitrate,
                     track.sample_rate,
                     track.file_size,
+                    serialize_track_genres(&track.genres)?,
                 ])?;
             }
         }
@@ -215,6 +257,14 @@ impl Database {
             existing_by_path
                 .values()
                 .filter(|track| !discovered.contains(&track.file_path))
+                .filter(|track| {
+                    let path = database_file_path(&track.file_path);
+                    // A live path can appear after traversal. Errors other than NotFound leave
+                    // its existence uncertain, so preserve the cached track in that case.
+                    !path.components().any(|part| part == Component::ParentDir)
+                        && std::fs::symlink_metadata(path)
+                            .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+                })
                 .map(|track| track.id.clone())
                 .collect()
         } else {
@@ -222,6 +272,7 @@ impl Database {
         };
         let missing_count = stale_ids.len();
         for id in &stale_ids {
+            check_cancelled()?;
             tx.execute("DELETE FROM lyrics_index WHERE track_id = ?1", [id])?;
             tx.execute("DELETE FROM tracks WHERE id = ?1", [id])?;
         }
@@ -230,7 +281,7 @@ impl Database {
             .iter()
             .filter(|path| existing_by_path.contains_key(*path) && !incoming_paths.contains(*path))
             .count();
-        tx.commit()?;
+        commit(tx)?;
 
         let status = if !request.traversal_complete {
             "failed"
@@ -253,6 +304,22 @@ impl Database {
     }
 
     pub fn delete_tracks(&self, ids: &[String]) -> SqliteResult<usize> {
+        self.delete_tracks_checked(ids, None)
+    }
+
+    pub(super) fn delete_tracks_in_roots(
+        &self,
+        ids: &[String],
+        roots: &[PathBuf],
+    ) -> SqliteResult<usize> {
+        self.delete_tracks_checked(ids, Some(roots))
+    }
+
+    fn delete_tracks_checked(
+        &self,
+        ids: &[String],
+        roots: Option<&[PathBuf]>,
+    ) -> SqliteResult<usize> {
         if ids.is_empty() {
             return Ok(0);
         }
@@ -261,10 +328,28 @@ impl Database {
         let tx = conn.transaction()?;
         let mut removed = 0;
         {
+            let mut track_path = tx.prepare_cached("SELECT file_path FROM tracks WHERE id = ?1")?;
             let mut delete_lyrics =
                 tx.prepare_cached("DELETE FROM lyrics_index WHERE track_id = ?1")?;
             let mut delete_track = tx.prepare_cached("DELETE FROM tracks WHERE id = ?1")?;
             for id in &normalized_ids {
+                if let Some(roots) = roots {
+                    let Some(path) = track_path
+                        .query_row([id], |row| row.get::<_, String>(0))
+                        .optional()?
+                    else {
+                        continue;
+                    };
+                    let path = database_file_path(&path);
+                    if !path.is_absolute()
+                        || path.components().any(|part| part == Component::ParentDir)
+                        || !is_path_allowed(&path, roots)
+                    {
+                        return Err(rusqlite::Error::InvalidParameterName(
+                            "Track is outside registered library folders".to_string(),
+                        ));
+                    }
+                }
                 delete_lyrics.execute([id])?;
                 removed += delete_track.execute([id])?;
             }
@@ -371,12 +456,21 @@ impl Database {
     }
 
     pub(super) fn map_db_track_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<DbTrack> {
+        let genres: String = row.get(21)?;
+        let genres = serde_json::from_str(&genres).map_err(|error| {
+            rusqlite::Error::FromSqlConversionFailure(
+                21,
+                rusqlite::types::Type::Text,
+                Box::new(error),
+            )
+        })?;
         Ok(DbTrack {
             id: row.get(0)?,
             title: row.get(1)?,
             artist: row.get(2)?,
             album_artist: row.get(3)?,
             album: row.get(4)?,
+            genres,
             year: row.get(5)?,
             duration: row.get(6)?,
             file_path: row.get(7)?,
@@ -435,7 +529,7 @@ impl Database {
         let query = format!(
             "SELECT id, title, artist, album_artist, album, year, duration, file_path, has_cover_art, 
                     cover_art_hash, blurhash, date_added, play_count, last_played, rating,
-                    track_number, disc_number, file_format, bitrate, sample_rate, file_size
+                    track_number, disc_number, file_format, bitrate, sample_rate, file_size, genres
              FROM tracks ORDER BY {} {}, id {} LIMIT ?1 OFFSET ?2",
             order_clause, order_dir, order_dir
         );
@@ -454,7 +548,7 @@ impl Database {
         let mut stmt = conn.prepare(
             "SELECT id, title, artist, album_artist, album, year, duration, file_path, has_cover_art, 
                     cover_art_hash, blurhash, date_added, play_count, last_played, rating,
-                    track_number, disc_number, file_format, bitrate, sample_rate, file_size
+                    track_number, disc_number, file_format, bitrate, sample_rate, file_size, genres
              FROM tracks ORDER BY date_added DESC",
         )?;
 
@@ -509,7 +603,7 @@ impl Database {
             let query = format!(
                 "SELECT id, title, artist, album_artist, album, year, duration, file_path, has_cover_art, 
                         cover_art_hash, blurhash, date_added, play_count, last_played, rating,
-                        track_number, disc_number, file_format, bitrate, sample_rate, file_size
+                        track_number, disc_number, file_format, bitrate, sample_rate, file_size, genres
                  FROM tracks WHERE id IN ({})",
                 placeholders
             );
@@ -532,25 +626,57 @@ impl Database {
         Ok(ordered_tracks)
     }
 
+    pub fn get_or_create_public_track_id(&self, track_id: &str) -> SqliteResult<Option<String>> {
+        let id = Self::normalize_path(track_id);
+        let conn = self.conn.lock();
+        let existing = conn
+            .query_row(
+                "SELECT public_id FROM track_playback_links WHERE track_id = ?1 AND public_id IS NOT NULL",
+                [&id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if existing.is_some() {
+            return Ok(existing);
+        }
+        let mut bytes = [0u8; 32];
+        OsRng
+            .try_fill_bytes(&mut bytes)
+            .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
+        let public_id = format!("v2-{}", hex::encode(bytes));
+        conn.query_row(
+            "INSERT INTO track_playback_links (track_id, public_id)
+             SELECT id, ?2 FROM tracks WHERE id = ?1
+             ON CONFLICT(track_id) DO UPDATE
+                 SET public_id = COALESCE(track_playback_links.public_id, excluded.public_id)
+             RETURNING public_id",
+            params![id, public_id],
+            |row| row.get(0),
+        )
+        .optional()
+    }
+
     pub fn get_track_by_public_id(&self, public_id: &str) -> SqliteResult<Option<DbTrack>> {
-        if public_id.len() != 64 || !public_id.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        if !matches!(public_id.len(), 64 | 67) {
+            return Ok(None);
+        }
+        let public_id = public_id.to_ascii_lowercase();
+        let hex = public_id.strip_prefix("v2-").unwrap_or(&public_id);
+        if hex.len() != 64 || !hex.bytes().all(|byte| byte.is_ascii_hexdigit()) {
             return Ok(None);
         }
         let conn = self.conn.lock();
-        let mut stmt = conn.prepare(
+        conn.query_row(
             "SELECT id, title, artist, album_artist, album, year, duration, file_path, has_cover_art,
                     cover_art_hash, blurhash, date_added, play_count, last_played, rating,
-                    track_number, disc_number, file_format, bitrate, sample_rate, file_size
-             FROM tracks",
-        )?;
-        let mut rows = stmt.query([])?;
-        while let Some(row) = rows.next()? {
-            let track = Self::map_db_track_row(row)?;
-            if Self::public_track_id(&track.file_path).eq_ignore_ascii_case(public_id) {
-                return Ok(Some(track));
-            }
-        }
-        Ok(None)
+                    track_number, disc_number, file_format, bitrate, sample_rate, file_size, genres
+             FROM tracks WHERE id = (
+                SELECT track_id FROM track_playback_links WHERE public_id = ?1 OR legacy_id = ?1
+             )",
+            [public_id],
+            Self::map_db_track_row,
+        )
+        .optional()
     }
 
     pub fn get_tracks_by_album_artist(
@@ -566,7 +692,7 @@ impl Database {
         let mut stmt = conn.prepare(
             "SELECT id, title, artist, album_artist, album, year, duration, file_path, has_cover_art,
                     cover_art_hash, blurhash, date_added, play_count, last_played, rating,
-                    track_number, disc_number, file_format, bitrate, sample_rate, file_size
+                    track_number, disc_number, file_format, bitrate, sample_rate, file_size, genres
              FROM tracks
              WHERE album = ?1 AND COALESCE(NULLIF(album_artist, ''), artist) = ?2
              ORDER BY COALESCE(disc_number, 1) ASC,
@@ -589,7 +715,7 @@ impl Database {
         let mut stmt = conn.prepare(
             "SELECT id, title, artist, album_artist, album, year, duration, file_path, has_cover_art,
                     cover_art_hash, blurhash, date_added, play_count, last_played, rating,
-                    track_number, disc_number, file_format, bitrate, sample_rate, file_size
+                    track_number, disc_number, file_format, bitrate, sample_rate, file_size, genres
              FROM tracks
              WHERE artist = ?1
              ORDER BY album COLLATE NOCASE ASC,
@@ -767,26 +893,21 @@ impl Database {
                 "folder_path must identify a non-root folder".to_string(),
             ));
         }
-        let normalized = if normalized_folder.ends_with('/') {
-            normalized_folder.clone()
-        } else {
-            format!("{}/", normalized_folder)
-        };
-        // Escape special LIKE characters with a backslash
-        let escaped = normalized
-            .replace('\\', "\\\\")
-            .replace('%', "\\%")
-            .replace('_', "\\_");
-        let like_pattern = format!("{}%", escaped);
+        let prefix = format!("{}/", normalized_folder.trim_end_matches('/'));
+        // Use a component boundary and exact case when matching stored library paths.
+        let belongs_to_folder = "(file_path = ?1 OR substr(file_path, 1, length(?2)) = ?2)
+            AND instr(file_path || '/', '/../') = 0";
         let tx = conn.transaction()?;
         tx.execute(
-            "DELETE FROM lyrics_index WHERE track_id = ?1 OR track_id LIKE ?2 ESCAPE '\\'",
-            params![normalized_folder, like_pattern],
+            &format!(
+                "DELETE FROM lyrics_index WHERE track_id IN
+                 (SELECT id FROM tracks WHERE {belongs_to_folder})"
+            ),
+            params![normalized_folder, prefix],
         )?;
-        // Query using normalized paths only (database should have normalized paths)
         let count = tx.execute(
-            "DELETE FROM tracks WHERE file_path = ?1 OR file_path LIKE ?2 ESCAPE '\\'",
-            params![normalized_folder, like_pattern],
+            &format!("DELETE FROM tracks WHERE {belongs_to_folder}"),
+            params![normalized_folder, prefix],
         )?;
         tx.commit()?;
         Ok(count)

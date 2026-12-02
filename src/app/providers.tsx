@@ -2,14 +2,16 @@ import { createAsyncStoragePersister } from '@tanstack/query-async-storage-persi
 import { QueryClient } from '@tanstack/react-query';
 import { PersistQueryClientProvider } from '@tanstack/react-query-persist-client';
 import { del, get, set } from 'idb-keyval';
-import { type ReactNode, useState } from 'react';
+import { type ReactNode, useEffect, useState } from 'react';
 import { HotkeysProvider } from 'react-hotkeys-hook';
-import { Toaster } from 'sonner';
+import { Toaster, toast } from 'sonner';
 import { setLibraryQueryClient } from '../features/library/queryClientBridge';
+import { subscribeToSettingsSaveFailure } from '../platform/tauri-zustand-storage';
 import { QUERY_CACHE_BUSTER, shouldPersistQuery } from './query-persistence';
 
 const QUERY_CACHE_KEY = 'tarab-query-cache';
 const PERSIST_MAX_AGE_MS = 86400000;
+const SAVE_FAILURE_TOAST = 'settings-save-failure';
 
 const idbPersisterStorage = {
   getItem: async (key: string): Promise<string | null> => {
@@ -61,6 +63,21 @@ export function AppProviders({ children }: { children: ReactNode }) {
       }),
   );
   setLibraryQueryClient(queryClient);
+
+  useEffect(
+    () =>
+      subscribeToSettingsSaveFailure((failed) => {
+        if (failed) {
+          toast.error('Could not save settings', {
+            id: SAVE_FAILURE_TOAST,
+            description: 'Some changes may be lost when Tarab closes.',
+          });
+        } else {
+          toast.dismiss(SAVE_FAILURE_TOAST);
+        }
+      }),
+    [],
+  );
 
   return (
     <PersistQueryClientProvider

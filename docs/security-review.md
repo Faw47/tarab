@@ -8,7 +8,7 @@ Tarab has three primary boundaries:
 - Tauri/Rust commands: trusted boundary for scanning, metadata extraction, cache maintenance, database mutation, and path validation.
 - External services and OS integrations: LRCLIB/network calls, autostart, global shortcuts, and the Rust library watcher.
 
-Custom application commands are main-window-only. The invoke handler rejects every custom command when the invoking window label is not `main`; the mini player uses snapshot/control events and its narrowly scoped plugin capabilities instead.
+Custom application commands are main-window-only. The mini player listens for snapshots and sends a fixed set of typed playback and window intents through its scoped plugin.
 
 ## Filesystem Policy
 
@@ -16,13 +16,23 @@ Renderer filesystem access is not enabled. The Rust native picker creates persis
 
 File mutation should continue to run through Rust commands that validate the selected library root before deleting database records, writing cache files, or touching local paths. Removing a library folder removes indexed records only and must not delete music files from disk.
 
-File associations enter a bounded native pending-intent queue. The renderer sees an opaque request ID and display names. A Play once decision authorizes only the exact selected file and consumes that authority after playback starts. An Import folder decision creates a persistent native folder grant.
+Reconciliation uses single-use evidence from native traversal. The main renderer supplies metadata
+for discovered files. Rust checks current grant scope and path absence before removing cached rows.
+
+File associations enter a bounded native pending-intent queue. The main renderer receives an opaque request ID, a display name, and the full parent folder path for the consent prompt. A Play once decision authorizes the exact selected file for one accepted playback request. An Import folder decision authorizes a specific folder. New and reauthorized grants exclude filesystem roots and the bare home directory.
+
+Audio and metadata read the resolved file path returned by the grant check. Linux and macOS open path components relative to directory handles without following links. Windows checks the resolved path of the opened handle. File moves and Trash restore refuse to replace an occupied destination. A move keeps the verified destination copy if it cannot remove the source. Tarab retains its Trash recovery record if the copy is in Trash. Tag edits read and write through the same staging file handle.
+
+External playback links require confirmation for the displayed track. Existing link IDs still resolve. Link diagnostics record the event kind and count.
 
 ## Privacy and network access
 
 Tarab has no analytics, crash-reporting, or error-telemetry client. The production CSP does not allow third-party network hosts.
 
-LRCLIB is the only application data service. It is disabled by default and requires explicit opt-in. Requests disclose title, artist, album, and duration. The Rust client rejects redirects and enforces the configured HTTPS endpoint, bounded fields, short timeouts, and a bounded response body.
+The renderer diagnostic logger redacts local paths. Native application log targets and the startup
+error file redact the home-directory prefix.
+
+LRCLIB is the only application data service. It is disabled by default. The Rust request path checks the persisted opt-in before sending title, artist, album, and duration. The client rejects redirects and enforces the configured HTTPS endpoint, bounded fields, short timeouts, and a bounded response body. Request errors omit the URL and its query.
 
 ## Dependency Audit Exceptions
 

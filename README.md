@@ -61,6 +61,8 @@ You can:
 * correct downloaded lyrics
 * fix individual mistimed lines
 
+Press Play in the lyrics editor to make the edited track active in the player and enable its timing controls. Your existing queue stays available.
+
 You do not need a separate LRC application just to repair or create lyrics for one track.
 
 ### Fix metadata inside your library
@@ -195,11 +197,14 @@ Tarab uses a Rust audio engine and supports:
 * gapless playback
 * next-track preloading
 * crossfade
-* playback speed control
+* speed and pitch control from 0.5× to 2×
 * volume control
-* volume boost
+* volume boost with soft peak limiting
 * audio output selection
 * queue management
+
+Open **Settings → Playback → Sound** to adjust speed and pitch or volume boost. Slower playback
+lowers pitch and faster playback raises it. Tarab remembers both settings between launches.
 
 The in-app playback surface is the **Now Playing bar**. The separate always-on-top window is the
 **Floating mini window**. The full player uses the same edge-mounted seek control as the Home hero.
@@ -218,7 +223,7 @@ You can control Tarab through:
 * operating-system media controls
 * the always-on-top mini player
 
-Audio file associations and `tarab://` links can send tracks or library searches into the application.
+Audio file associations and `tarab://` links can send tracks or library searches into the application. Playback links show the linked track and ask you to confirm before playing it.
 
 ## Feature reference
 
@@ -269,9 +274,9 @@ Audio file associations and `tarab://` links can send tracks or library searches
 * smart shuffle: each queue entry plays once per pass, Previous follows the shuffle order, and Play Next tracks play first
 * shuffle history
 * repeat modes (with Repeat Off, shuffle stops after one pass; a manual Next leaves a Repeat One track)
-* playback speed control
+* speed and pitch control from 0.5× to 2×
 * volume control
-* volume boost
+* volume boost with soft peak limiting
 * audio output selection, with recovery when the device disappears or the system default changes
 
 ### Desktop integration
@@ -330,16 +335,21 @@ Local data includes:
 * artwork cache
 * application logs
 
+A settings save failure displays a notice in the app. Existing preferences load before Tarab
+refreshes its cached list of music folders from native grants.
+If Windows ends the session before Tarab's window can save, Tarab can recover the latest playback
+position for the track already in the saved session.
+
 Offline playback and library management make no network requests.
 
-Optional LRCLIB lookup sends track metadata to LRCLIB only after you enable that feature.
+Online lyrics lookup is off by default. Enable **Auto-fetch lyrics** in Settings to let Tarab send the track title, artist, album, and duration (when available) to LRCLIB over HTTPS when local lyrics are missing. Tarab sends no audio or file paths with these requests.
 
-The native Rust backend controls access to music folders. Renderer code cannot grant itself access to arbitrary paths.
+The native Rust backend controls access to music folders. Choose a specific folder when adding or reauthorizing a source. The entire home directory and top-level roots such as `/` or `C:\\` cannot be selected for new authorization.
 
 File-association requests use bounded choices:
 
-* **Play once**
-* **Import folder**
+* **Play once** opens the selected file with temporary access.
+* **Import folder** shows the full folder path and asks you to confirm persistent access.
 * **Cancel**
 
 Tarab does not require an account and includes no analytics or crash-reporting client.

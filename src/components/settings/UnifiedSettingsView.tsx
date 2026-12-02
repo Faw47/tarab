@@ -56,8 +56,8 @@ const pageCopy: Record<SettingsPage, { eyebrow: string; title: string; descripti
   },
   playback: {
     eyebrow: 'Playback',
-    title: 'Transition, Queue, and Shuffle',
-    description: 'Tune playback continuity and shuffle behavior without changing library metadata.',
+    title: 'Sound, Transitions, and Queue',
+    description: 'Adjust playback sound, track transitions, shuffle, and the output device.',
   },
   appearance: {
     eyebrow: 'Appearance',
@@ -77,8 +77,7 @@ const pageCopy: Record<SettingsPage, { eyebrow: string; title: string; descripti
   },
 };
 
-const formatScanTime = (date?: Date) => {
-  if (!date) return 'Not scanned yet';
+const formatScanTime = (date: Date) => {
   return new Intl.DateTimeFormat(undefined, {
     month: 'short',
     day: 'numeric',
@@ -232,9 +231,15 @@ export const UnifiedSettingsView = memo(
               </div>
               {page === 'library' ? (
                 <div className="flex flex-wrap gap-2 text-xs text-text-muted">
-                  <span>{trackCount.toLocaleString()} tracks</span>
-                  <span>{albumsCount.toLocaleString()} albums</span>
-                  <span>{libraryFolders.length} sources</span>
+                  <span>
+                    {trackCount.toLocaleString()} {trackCount === 1 ? 'track' : 'tracks'}
+                  </span>
+                  <span>
+                    {albumsCount.toLocaleString()} {albumsCount === 1 ? 'album' : 'albums'}
+                  </span>
+                  <span>
+                    {libraryFolders.length} {libraryFolders.length === 1 ? 'source' : 'sources'}
+                  </span>
                 </div>
               ) : null}
             </div>
@@ -345,8 +350,11 @@ export const UnifiedSettingsView = memo(
                         label={<span className="block truncate">{folder}</span>}
                         description={
                           <span className="block truncate">
-                            {trackTotal.toLocaleString()} indexed tracks · Last scanned{' '}
-                            {formatScanTime(folderStatus?.lastScanned)}
+                            {trackTotal.toLocaleString()} indexed{' '}
+                            {trackTotal === 1 ? 'track' : 'tracks'} ·{' '}
+                            {folderStatus?.lastScanned
+                              ? `Last scanned ${formatScanTime(folderStatus.lastScanned)}`
+                              : 'Not scanned yet'}
                           </span>
                         }
                         meta={

@@ -1,6 +1,18 @@
-import { beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { DEFAULT_SHORTCUTS, useSettingsStore } from './settings-store';
+
+const { readStoredSettings } = vi.hoisted(() => ({
+  readStoredSettings: vi.fn<() => Promise<string | null>>(async () => null),
+}));
+
+vi.mock('../platform/tauri-zustand-storage', () => ({
+  createTauriZustandStorage: () => ({
+    getItem: readStoredSettings,
+    setItem: async () => undefined,
+    removeItem: async () => undefined,
+  }),
+}));
 
 describe('settings-store library folders', () => {
   beforeEach(() => {
@@ -46,5 +58,47 @@ describe('settings-store shortcuts', () => {
     useSettingsStore.getState().setShortcut('next', '   ');
 
     expect(useSettingsStore.getState().shortcuts.next).toBe(DEFAULT_SHORTCUTS.next);
+  });
+});
+
+describe('settings hydration', () => {
+  afterEach(() => {
+    readStoredSettings.mockReset();
+    useSettingsStore.setState(useSettingsStore.getInitialState(), true);
+  });
+
+  it('keeps valid current-version fields and falls back for invalid fields', async () => {
+    readStoredSettings.mockResolvedValueOnce(
+      JSON.stringify({
+        version: 7,
+        state: {
+          theme: 'neobrutalism',
+          autoLyrics: 'true',
+          crossfadeSeconds: 900,
+          libraryFolders: ['C:\\Music\\Jazz', 'C:/Music'],
+          shortcuts: { next: ' Ctrl + Alt + N ', previous: 42 },
+          setTheme: 'invalid saved action',
+        },
+      }),
+    );
+    await useSettingsStore.persist.rehydrate();
+
+    const state = useSettingsStore.getState();
+    expect(state.theme).toBe('neobrutalism');
+    expect(state.autoLyrics).toBe(false);
+    expect(state.crossfadeSeconds).toBe(0);
+    expect(state.libraryFolders).toEqual(['C:/Music']);
+    expect(state.shortcuts).toEqual({ ...DEFAULT_SHORTCUTS, next: 'Ctrl+Alt+N' });
+    expect(state.setTheme).toBeTypeOf('function');
+  });
+
+  it('requires a new lyrics opt-in for settings without a version', async () => {
+    readStoredSettings.mockResolvedValueOnce(
+      JSON.stringify({ state: { autoLyrics: true, lyricsEnabled: false } }),
+    );
+    await useSettingsStore.persist.rehydrate();
+
+    expect(useSettingsStore.getState().autoLyrics).toBe(false);
+    expect(useSettingsStore.getState().lyricsEnabled).toBe(false);
   });
 });

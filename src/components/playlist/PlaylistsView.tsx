@@ -82,6 +82,7 @@ export function PlaylistsView() {
   >('all');
   const [deletePending, setDeletePending] = useState(false);
   const detail = usePlaylistDetailQuery(selectedId);
+  const trackOrder = detail.data?.trackIds;
   const ordered = useMemo(
     () =>
       [...(playlists.data ?? [])].sort(
@@ -155,13 +156,37 @@ export function PlaylistsView() {
   );
 
   const moveEntry = async (trackId: string, direction: -1 | 1) => {
-    if (!detail.data) return;
-    const ids = detail.data.entries.map((entry) => entry.trackId);
-    const from = ids.indexOf(trackId);
+    if (detail.data?.playlistType !== 'Manual' || reorderTracks.isPending) return;
+    const expectedTrackIds = detail.data.trackIds;
+    const from = expectedTrackIds.indexOf(trackId);
     const to = from + direction;
-    if (from < 0 || to < 0 || to >= ids.length) return;
-    [ids[from], ids[to]] = [ids[to], ids[from]];
-    await reorderTracks.mutateAsync({ playlistId: detail.data.id, trackIds: ids });
+    if (from < 0 || to < 0 || to >= expectedTrackIds.length) return;
+    const trackIds = [...expectedTrackIds];
+    [trackIds[from], trackIds[to]] = [trackIds[to], trackIds[from]];
+    try {
+      await reorderTracks.mutateAsync({
+        playlistId: detail.data.id,
+        expectedTrackIds,
+        trackIds,
+        mutationId: crypto.randomUUID(),
+      });
+    } catch (error) {
+      reportError('Failed to reorder playlist', { source: 'playlists-view', error });
+    }
+  };
+
+  const removeSelectedEntries = async () => {
+    if (!detail.data || removeTracks.isPending) return;
+    try {
+      await removeTracks.mutateAsync({
+        playlistId: detail.data.id,
+        trackIds: [...selectedTrackIds],
+        mutationId: crypto.randomUUID(),
+      });
+      setSelectedTrackIds(new Set());
+    } catch (error) {
+      reportError('Failed to remove tracks from playlist', { source: 'playlists-view', error });
+    }
   };
 
   const relinkEntry = async (entry: PlaylistEntry) => {
@@ -196,23 +221,12 @@ export function PlaylistsView() {
     );
   };
 
-  const renderEntry = (entry: PlaylistEntry, as: 'li' | 'div', index = 0) => {
+  const renderEntry = (entry: PlaylistEntry, as: 'li' | 'div') => {
     const Row = as;
-    // Virtualized rows are divs inside wrappers, so they carry listitem semantics and their place
-    // in the whole list (only a window of rows exists in the DOM).
-    const listItemProps =
-      as === 'div'
-        ? {
-            role: 'listitem' as const,
-            'aria-setsize': visibleEntries.length,
-            'aria-posinset': index + 1,
-          }
-        : {};
     const name = entry.title ?? entry.trackId;
     return (
       <Row
         key={`${entry.trackId}-${entry.position}`}
-        {...listItemProps}
         className="flex h-12 items-center justify-between gap-3 border-b border-current/10 text-sm"
       >
         <label className="flex min-w-0 flex-1 items-center gap-3">
@@ -260,22 +274,28 @@ export function PlaylistsView() {
               </Button>
             </>
           ) : null}
-          <button
-            aria-label={`Move ${name} up`}
-            onClick={() => void moveEntry(entry.trackId, -1)}
-            disabled={entry.position === 0}
-            className="rounded p-1 hover:bg-current/10 disabled:opacity-30"
-          >
-            <ChevronUp className="h-4 w-4" />
-          </button>
-          <button
-            aria-label={`Move ${name} down`}
-            onClick={() => void moveEntry(entry.trackId, 1)}
-            disabled={entry.position === (detail.data?.entries.length ?? 0) - 1}
-            className="rounded p-1 hover:bg-current/10 disabled:opacity-30"
-          >
-            <ChevronDown className="h-4 w-4" />
-          </button>
+          {detail.data?.playlistType === 'Manual' ? (
+            <>
+              <button
+                type="button"
+                aria-label={`Move ${name} up`}
+                onClick={() => void moveEntry(entry.trackId, -1)}
+                disabled={reorderTracks.isPending || entry.trackId === trackOrder?.[0]}
+                className="rounded p-1 hover:bg-current/10 disabled:opacity-30"
+              >
+                <ChevronUp className="h-4 w-4" />
+              </button>
+              <button
+                type="button"
+                aria-label={`Move ${name} down`}
+                onClick={() => void moveEntry(entry.trackId, 1)}
+                disabled={reorderTracks.isPending || entry.trackId === trackOrder?.at(-1)}
+                className="rounded p-1 hover:bg-current/10 disabled:opacity-30"
+              >
+                <ChevronDown className="h-4 w-4" />
+              </button>
+            </>
+          ) : null}
         </span>
       </Row>
     );
@@ -479,15 +499,8 @@ export function PlaylistsView() {
                       {selectedTrackIds.size > 0 ? (
                         <Button
                           variant="secondary"
-                          onClick={() => {
-                            if (!detail.data) return;
-                            void removeTracks
-                              .mutateAsync({
-                                playlistId: detail.data.id,
-                                trackIds: [...selectedTrackIds],
-                              })
-                              .then(() => setSelectedTrackIds(new Set()));
-                          }}
+                          disabled={removeTracks.isPending}
+                          onClick={() => void removeSelectedEntries()}
                         >
                           <Trash2 className="h-4 w-4" />
                           Remove {selectedTrackIds.size}
@@ -513,10 +526,10 @@ export function PlaylistsView() {
                         items={visibleEntries}
                         itemHeight={ENTRY_ROW_HEIGHT}
                         getItemKey={(entry) => `${entry.trackId}-${entry.position}`}
-                        containerProps={{ role: 'list', 'aria-label': 'Playlist tracks' }}
+                        containerProps={{ 'aria-label': 'Playlist tracks' }}
                         className="overflow-y-auto"
                         style={{ height: Math.min(visibleEntries.length * ENTRY_ROW_HEIGHT, 576) }}
-                        renderItem={(entry, index) => renderEntry(entry, 'div', index)}
+                        renderItem={(entry) => renderEntry(entry, 'div')}
                       />
                     ) : (
                       <ol aria-label="Playlist tracks">

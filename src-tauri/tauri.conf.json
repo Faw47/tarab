@@ -80,6 +80,10 @@
       "icons/icon.icns",
       "icons/icon.ico"
     ],
+    "linux": {
+      "deb": { "desktopTemplate": "linux/Tarab.desktop", "depends": ["libasound2", "xdg-utils"] },
+      "rpm": { "desktopTemplate": "linux/Tarab.desktop" }
+    },
     "macOS": {
       "minimumSystemVersion": "12.0"
     },
@@ -90,13 +94,18 @@
     "fileAssociations": [
       { "ext": ["mp3"], "name": "MP3 Audio", "description": "MP3 Audio File", "role": "Viewer" },
       { "ext": ["flac"], "name": "FLAC Audio", "description": "FLAC Audio File", "role": "Viewer" },
-      { "ext": ["aiff"], "name": "AIFF Audio", "description": "AIFF Audio File", "role": "Viewer" },
+      {
+        "ext": ["aiff", "aif"],
+        "name": "AIFF Audio",
+        "description": "AIFF Audio File",
+        "role": "Viewer"
+      },
       { "ext": ["wav"], "name": "WAV Audio", "description": "WAV Audio File", "role": "Viewer" },
       { "ext": ["ogg"], "name": "OGG Audio", "description": "OGG Audio File", "role": "Viewer" },
       { "ext": ["m4a"], "name": "M4A Audio", "description": "M4A Audio File", "role": "Viewer" },
       { "ext": ["aac"], "name": "AAC Audio", "description": "AAC Audio File", "role": "Viewer" },
       { "ext": ["alac"], "name": "ALAC Audio", "description": "ALAC Audio File", "role": "Viewer" },
-      { "ext": ["wma"], "name": "WMA Audio", "description": "WMA Audio File", "role": "Viewer" }
+      { "ext": ["opus"], "name": "Opus Audio", "description": "Opus Audio File", "role": "Viewer" }
     ]
   }
 }

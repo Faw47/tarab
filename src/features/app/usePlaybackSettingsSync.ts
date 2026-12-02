@@ -1,7 +1,7 @@
 import { useEffect, useRef } from 'react';
 import { switchAudioOutputDevice } from '../../lib/playback-actions';
 import { reportError } from '../../lib/report-error';
-import { setCrossfadeDuration } from '../../lib/tauri-commands';
+import { setAudioBooster, setCrossfadeDuration, setPlaybackSpeed } from '../../lib/tauri-commands';
 import { usePlayerStore } from '../../store/player-store';
 import { useSettingsStore } from '../../store/settings-store';
 
@@ -41,4 +41,19 @@ export function usePlaybackSettingsSync() {
   useEffect(() => {
     syncShuffleHistorySize(shuffleHistorySize);
   }, [shuffleHistorySize, syncShuffleHistorySize]);
+
+  useEffect(() => {
+    return usePlayerStore.subscribe((state, previous) => {
+      if (state.playbackSpeed !== previous.playbackSpeed) {
+        void setPlaybackSpeed(state.playbackSpeed).catch((error) =>
+          reportError('Failed to apply playback speed', { source: 'playback-settings', error }),
+        );
+      }
+      if (state.boosterLevel !== previous.boosterLevel) {
+        void setAudioBooster(state.boosterLevel).catch((error) =>
+          reportError('Failed to apply volume boost', { source: 'playback-settings', error }),
+        );
+      }
+    });
+  }, []);
 }

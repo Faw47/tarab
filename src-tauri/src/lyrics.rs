@@ -1,11 +1,14 @@
 use crate::database::{LyricsIndexEntry, SharedDatabase, TrackPathRow};
 use crate::file_ops::{ensure_existing_path_allowed, SharedLibraryRoots};
+use crate::fixed_store::{read_fixed_store_key, SharedFixedStore};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use std::collections::{HashMap, HashSet};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 use tauri::async_runtime::spawn_blocking;
-use tauri::State;
+use tauri::{AppHandle, Manager, State};
 
 #[derive(Debug, Deserialize)]
 struct LrclibRecord {
@@ -18,6 +21,8 @@ struct LrclibRecord {
 const MAX_LYRICS_SIDECAR_BYTES: u64 = 1024 * 1024;
 const MAX_LRCLIB_RESPONSE_BYTES: usize = 1024 * 1024;
 const MAX_LRCLIB_FIELD_CHARS: usize = 512;
+// The renderer's settings migration resets this choice for versions older than 7.
+const ONLINE_LYRICS_OPT_IN_VERSION: u64 = 7;
 
 fn trim_nonempty(s: &str) -> Option<String> {
     let t = s.trim();
@@ -63,13 +68,37 @@ fn load_local_lyrics_for_track(track_path: &str, roots: &[PathBuf]) -> Option<St
     None
 }
 
-/// LRCLIB fallback. Call only after local lyrics are confirmed empty.
-pub async fn fetch_lrclib(
+fn lyrics_http_error(operation: &str, error: reqwest::Error) -> String {
+    format!("{operation}: {}", error.without_url())
+}
+
+async fn read_lyrics_settings(store: &SharedFixedStore) -> Result<Option<Value>, String> {
+    read_fixed_store_key("settings".to_string(), "tarab-settings".to_string(), store)
+        .await
+        .map_err(|_| "Failed to read online lyrics setting".to_string())
+}
+
+/// The only path that sends track metadata to LRCLIB.
+async fn fetch_lrclib(
     artist: &str,
     title: &str,
     album: &str,
     duration_secs: f64,
+    settings: Option<Value>,
 ) -> Result<Option<String>, String> {
+    let opted_in = settings.is_some_and(|settings| {
+        settings["version"]
+            .as_u64()
+            .is_some_and(|version| version >= ONLINE_LYRICS_OPT_IN_VERSION)
+            && settings
+                .pointer("/state/autoLyrics")
+                .and_then(Value::as_bool)
+                == Some(true)
+    });
+    if !opted_in {
+        return Ok(None);
+    }
+
     if [artist, title, album]
         .iter()
         .any(|value| value.chars().count() > MAX_LRCLIB_FIELD_CHARS)
@@ -83,7 +112,7 @@ pub async fn fetch_lrclib(
         .timeout(std::time::Duration::from_secs(10))
         .redirect(reqwest::redirect::Policy::none())
         .build()
-        .map_err(|e| format!("Failed to create lyrics client: {}", e))?;
+        .map_err(|error| lyrics_http_error("Failed to create lyrics client", error))?;
 
     let duration_str = if duration_secs.is_finite() && duration_secs > 0.0 {
         Some(((duration_secs.round() as i64).max(1)).to_string())
@@ -104,7 +133,7 @@ pub async fn fetch_lrclib(
     let mut resp = req
         .send()
         .await
-        .map_err(|e| format!("Lyrics request failed: {}", e))?;
+        .map_err(|error| lyrics_http_error("Lyrics request failed", error))?;
     let response_url = resp.url();
     if response_url.scheme() != "https"
         || response_url.host_str() != Some("lrclib.net")
@@ -133,7 +162,7 @@ pub async fn fetch_lrclib(
     while let Some(chunk) = resp
         .chunk()
         .await
-        .map_err(|e| format!("Failed to read lyrics response: {}", e))?
+        .map_err(|error| lyrics_http_error("Failed to read lyrics response", error))?
     {
         let next_len = body
             .len()
@@ -145,8 +174,8 @@ pub async fn fetch_lrclib(
         body.extend_from_slice(&chunk);
     }
 
-    let data: LrclibRecord = serde_json::from_slice(&body)
-        .map_err(|e| format!("Failed to parse lyrics response: {}", e))?;
+    let data: LrclibRecord =
+        serde_json::from_slice(&body).map_err(|_| "Failed to parse lyrics response".to_string())?;
 
     if let Some(ref s) = data.synced_lyrics {
         if let Some(out) = trim_nonempty(s) {
@@ -176,7 +205,7 @@ pub struct LyricsSearchResult {
     pub matched_line_index: usize, // Line number (0-indexed)
 }
 
-/// Resolves lyrics: **local sidecars first**; LRCLIB only when local is empty and `auto_lyrics` is true.
+/// Resolves local sidecars first, then uses LRCLIB only when requested and enabled in settings.
 #[tauri::command]
 pub async fn get_lyrics_for_track(
     track_path: String,
@@ -185,10 +214,10 @@ pub async fn get_lyrics_for_track(
     title: String,
     album: String,
     duration: f64,
-    roots_state: tauri::State<'_, SharedLibraryRoots>,
+    app: AppHandle,
 ) -> Result<Option<String>, String> {
     let path = std::path::Path::new(&track_path);
-    let roots = roots_state.read().roots.clone();
+    let roots = app.state::<SharedLibraryRoots>().read().roots.clone();
     if crate::file_ops::ensure_existing_path_allowed(path, &roots, "read lyrics for track").is_err()
     {
         return Ok(None);
@@ -197,7 +226,8 @@ pub async fn get_lyrics_for_track(
         return Ok(Some(local));
     }
     if auto_lyrics {
-        return fetch_lrclib(&artist, &title, &album, duration).await;
+        let settings = read_lyrics_settings(app.state::<SharedFixedStore>().inner()).await?;
+        return fetch_lrclib(&artist, &title, &album, duration, settings).await;
     }
     Ok(None)
 }
@@ -209,9 +239,11 @@ pub async fn fetch_lrclib_lyrics(
     title: String,
     album: String,
     duration: f64,
+    fixed_store: State<'_, SharedFixedStore>,
 ) -> Result<Option<String>, String> {
     let _ = file_path;
-    fetch_lrclib(&artist, &title, &album, duration).await
+    let settings = read_lyrics_settings(fixed_store.inner()).await?;
+    fetch_lrclib(&artist, &title, &album, duration, settings).await
 }
 
 /// Writes the sidecar through a staged copy and fsync, so it runs off the main thread.
@@ -246,7 +278,9 @@ fn write_lyrics_for_track_checked(
         crate::file_ops::ensure_target_path_allowed(&lrc_path, roots, "write lyrics sidecar")?;
     }
     crate::file_ops::replace_file_atomically(&lrc_path, false, |staged| {
-        std::fs::write(staged, content).map_err(|e| format!("Failed to write lyrics: {}", e))
+        staged
+            .write_all(content.as_bytes())
+            .map_err(|e| format!("Failed to write lyrics: {}", e))
     })
 }
 
@@ -570,6 +604,59 @@ mod tests {
     }
 
     #[test]
+    fn online_lyrics_does_not_prepare_a_request_without_persisted_consent() {
+        // Oversized metadata exercises request preparation without making a network request.
+        let artist = "a".repeat(MAX_LRCLIB_FIELD_CHARS + 1);
+        for settings in [
+            None,
+            Some(serde_json::json!({"version": 7, "state": {"autoLyrics": false}})),
+            Some(serde_json::json!({"version": 7, "state": {"autoLyrics": "true"}})),
+            Some(serde_json::json!({"version": 7, "state": {}})),
+            Some(serde_json::json!({"version": 6, "state": {"autoLyrics": true}})),
+            Some(serde_json::json!({"state": {"autoLyrics": true}})),
+        ] {
+            let result = tauri::async_runtime::block_on(fetch_lrclib(
+                &artist, "Title", "Album", 120.0, settings,
+            ));
+            assert_eq!(result, Ok(None));
+        }
+    }
+
+    #[test]
+    fn online_lyrics_prepares_a_request_with_persisted_consent() {
+        let artist = "a".repeat(MAX_LRCLIB_FIELD_CHARS + 1);
+        let settings = serde_json::json!({"version": 7, "state": {"autoLyrics": true}});
+        let result = tauri::async_runtime::block_on(fetch_lrclib(
+            &artist,
+            "Title",
+            "Album",
+            120.0,
+            Some(settings),
+        ));
+
+        assert_eq!(
+            result,
+            Err("Lyrics request metadata is too long".to_string())
+        );
+    }
+
+    #[test]
+    fn online_lyrics_error_omits_request_url_and_metadata() {
+        let error = tauri::async_runtime::block_on(async {
+            reqwest::Client::new()
+                .get("file:///lyrics-test?track_name=Example+Title")
+                .send()
+                .await
+                .expect_err("Reqwest rejects non-HTTP URLs without making a request")
+        });
+
+        assert_eq!(
+            lyrics_http_error("Lyrics request failed", error),
+            "Lyrics request failed: builder error"
+        );
+    }
+
+    #[test]
     fn write_lyrics_rejects_outside_root() {
         let allowed_root = temp_dir("allowed");
         let outside_root = temp_dir("outside");
@@ -668,6 +755,7 @@ mod tests {
             artist: "Artist".to_string(),
             album_artist: None,
             album: "Album".to_string(),
+            genres: Vec::new(),
             year: Some(2024),
             duration: 180.0,
             file_path,

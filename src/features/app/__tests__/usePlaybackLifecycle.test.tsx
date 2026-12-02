@@ -1,5 +1,6 @@
 import { render, waitFor } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { PlaybackStartError } from '../../../lib/playback-start-error';
 import { usePlayerStore } from '../../../store/player-store';
 import { useSettingsStore } from '../../../store/settings-store';
 import playbackEvents from '../../../test/ipc-fixtures/playback-events.json';
@@ -25,6 +26,7 @@ const {
   dbUpdatePlayStatsMock,
   preloadNextTrackMock,
   playAdjacentTrackMock,
+  waitForPlaybackTransportMock,
   reportErrorMock,
   logErrorMock,
 } = vi.hoisted(() => {
@@ -39,10 +41,11 @@ const {
         };
       },
     ),
-    crossfadeToTrackMock: vi.fn(async () => 2),
+    crossfadeToTrackMock: vi.fn(async (): Promise<number | null> => 2),
     dbUpdatePlayStatsMock: vi.fn(async () => undefined),
-    preloadNextTrackMock: vi.fn(async () => undefined),
-    playAdjacentTrackMock: vi.fn(async (): Promise<Track | null | void> => undefined),
+    preloadNextTrackMock: vi.fn(async (): Promise<number | null> => 2),
+    playAdjacentTrackMock: vi.fn(async (): Promise<Track | null> => null),
+    waitForPlaybackTransportMock: vi.fn(async () => undefined),
     reportErrorMock: vi.fn(),
     logErrorMock: vi.fn(),
   };
@@ -61,13 +64,15 @@ vi.mock('../../../platform/tauri-zustand-storage', () => ({
 }));
 
 vi.mock('../../../lib/tauri-commands', () => ({
+  crossfadeToTrack: crossfadeToTrackMock,
   dbUpdatePlayStats: dbUpdatePlayStatsMock,
 }));
 
-vi.mock('../../../lib/playback-actions', () => ({
-  crossfadeToSource: crossfadeToTrackMock,
+vi.mock(import('../../../lib/playback-actions'), async (importOriginal) => ({
+  ...(await importOriginal()),
   playAdjacentTrack: playAdjacentTrackMock,
   preloadGaplessSource: preloadNextTrackMock,
+  waitForPlaybackTransport: waitForPlaybackTransportMock,
 }));
 
 vi.mock('../../../lib/report-error', () => ({
@@ -114,6 +119,8 @@ describe('usePlaybackLifecycle', () => {
   beforeEach(() => {
     listeners.clear();
     vi.clearAllMocks();
+    crossfadeToTrackMock.mockReset();
+    crossfadeToTrackMock.mockResolvedValue(2);
 
     usePlayerStore.setState(initialPlayerState, true);
     useSettingsStore.setState(initialSettingsState, true);
@@ -155,6 +162,28 @@ describe('usePlaybackLifecycle', () => {
     expect(crossfadeToTrackMock).not.toHaveBeenCalled();
   });
 
+  it('handles a near-end event received before the source acknowledgement', async () => {
+    let acknowledge: (value: undefined) => void = () => undefined;
+    waitForPlaybackTransportMock.mockImplementationOnce(
+      () =>
+        new Promise<undefined>((resolve) => {
+          acknowledge = resolve;
+        }),
+    );
+    crossfadeToTrackMock.mockResolvedValueOnce(3);
+    render(<Harness />);
+    await waitFor(() => expect(listeners.has('playback-near-end')).toBe(true));
+
+    void listeners.get('playback-near-end')?.({ payload: { ...nearEnd(), generation: 2 } });
+    expect(crossfadeToTrackMock).not.toHaveBeenCalled();
+    setActivePlaybackGeneration(2);
+    acknowledge(undefined);
+
+    await waitFor(() =>
+      expect(crossfadeToTrackMock).toHaveBeenCalledWith('/music/track-2.mp3', 4, 2, undefined),
+    );
+  });
+
   it('crossfades to the next queue track on near-end', async () => {
     render(<Harness />);
 
@@ -166,20 +195,8 @@ describe('usePlaybackLifecycle', () => {
     expect(handler).toBeTruthy();
     await handler?.({ payload: nearEnd() });
 
-    expect(crossfadeToTrackMock).toHaveBeenCalledWith('/music/track-2.mp3', 4);
-    expect(usePlayerStore.getState().currentTrack?.id).toBe('track-1');
-
-    await listeners.get('playback-transition')?.({
-      payload: {
-        generation: 2,
-        state: 'crossfadeStarted',
-        filePath: '/music/track-2.mp3',
-        message: null,
-        recoverable: true,
-      },
-    });
-
-    expect(usePlayerStore.getState().currentTrack?.id).toBe('track-2');
+    expect(crossfadeToTrackMock).toHaveBeenCalledWith('/music/track-2.mp3', 4, 1, undefined);
+    await waitFor(() => expect(usePlayerStore.getState().currentTrack?.id).toBe('track-2'));
     expect(usePlayerStore.getState().queueIndex).toBe(1);
   });
 
@@ -192,12 +209,55 @@ describe('usePlaybackLifecycle', () => {
     });
 
     await listeners.get('playback-near-end')?.({ payload: nearEnd() });
+    await waitFor(() => expect(getActivePlaybackGeneration()).toBe(2));
     await listeners.get('playback-ended')?.({
       payload: { path: '/music/track-1.mp3', seamless: false },
     });
 
     expect(playAdjacentTrackMock).not.toHaveBeenCalled();
     expect(dbUpdatePlayStatsMock).not.toHaveBeenCalled();
+  });
+
+  it('drops an automatic advance delayed past a newer source request', async () => {
+    useSettingsStore.setState({ gapless: false });
+    render(<Harness />);
+    await waitFor(() => expect(listeners.has('playback-ended')).toBe(true));
+    vi.useFakeTimers();
+    try {
+      void listeners.get('playback-ended')?.({
+        payload: { path: '/music/track-1.mp3', seamless: false, generation: 1 },
+      });
+      notePlaybackIntervention();
+      await vi.advanceTimersByTimeAsync(200);
+      expect(playAdjacentTrackMock).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('follows the crossfading track when a queue edit moves it', async () => {
+    let finishCrossfade: (generation: number) => void = () => undefined;
+    crossfadeToTrackMock.mockImplementationOnce(
+      () =>
+        new Promise<number>((resolve) => {
+          finishCrossfade = resolve;
+        }),
+    );
+    render(<Harness />);
+    await waitFor(() => expect(listeners.has('playback-near-end')).toBe(true));
+    await listeners.get('playback-near-end')?.({ payload: nearEnd() });
+    await waitFor(() => expect(crossfadeToTrackMock).toHaveBeenCalledOnce());
+
+    const player = usePlayerStore.getState();
+    player.setQueue([
+      player.queue[0],
+      { ...queue[1], id: 'other', filePath: '/music/other.mp3' },
+      player.queue[1],
+    ]);
+    finishCrossfade(2);
+
+    await waitFor(() => expect(usePlayerStore.getState().currentTrack?.id).toBe('track-2'));
+    expect(usePlayerStore.getState().queueIndex).toBe(2);
   });
 
   it('advances after a Repeat One crossfade that never reported completion', async () => {
@@ -219,7 +279,7 @@ describe('usePlaybackLifecycle', () => {
         recoverable: true,
       },
     });
-    expect(getActivePlaybackGeneration()).toBe(2);
+    await waitFor(() => expect(getActivePlaybackGeneration()).toBe(2));
 
     await listeners.get('playback-ended')?.({
       payload: { path: '/music/track-1.mp3', seamless: false, generation: 2 },
@@ -233,7 +293,7 @@ describe('usePlaybackLifecycle', () => {
     });
   });
 
-  it('ignores a crossfade start after the user changed playback', async () => {
+  it('ignores a crossfade transition and reply for an older generation', async () => {
     let resolveCrossfade: (generation: number) => void = () => undefined;
     crossfadeToTrackMock.mockImplementationOnce(
       () =>
@@ -263,9 +323,58 @@ describe('usePlaybackLifecycle', () => {
       },
     });
     resolveCrossfade(2);
-
-    expect(usePlayerStore.getState().queueIndex).toBe(0);
+    await waitFor(() => expect(usePlayerStore.getState().queueIndex).toBe(0));
     expect(getActivePlaybackGeneration()).toBe(3);
+  });
+
+  it('accepts an already-dispatched crossfade if a newer Play cannot start', async () => {
+    let finishCrossfade: (generation: number) => void = () => undefined;
+    crossfadeToTrackMock.mockImplementationOnce(
+      () =>
+        new Promise<number>((resolve) => {
+          finishCrossfade = resolve;
+        }),
+    );
+    render(<Harness />);
+    await waitFor(() => expect(listeners.has('playback-near-end')).toBe(true));
+    await listeners.get('playback-near-end')?.({ payload: nearEnd() });
+    await waitFor(() => expect(crossfadeToTrackMock).toHaveBeenCalledOnce());
+
+    notePlaybackIntervention(); // Rejected native preflight leaves generation 1 active.
+    finishCrossfade(2);
+
+    await waitFor(() => expect(usePlayerStore.getState().currentTrack?.id).toBe('track-2'));
+    expect(getActivePlaybackGeneration()).toBe(2);
+  });
+
+  it('handles a decode failure that arrives before the Play reply', async () => {
+    let finishTransport: (value: undefined) => void = () => undefined;
+    waitForPlaybackTransportMock.mockImplementationOnce(
+      () =>
+        new Promise<undefined>((resolve) => {
+          finishTransport = resolve;
+        }),
+    );
+    render(<Harness />);
+    await waitFor(() => expect(listeners.has('playback-error')).toBe(true));
+
+    void listeners.get('playback-error')?.({
+      payload: {
+        generation: 2,
+        filePath: queue[1].filePath,
+        stage: 'decode',
+        message: 'Unreadable track',
+        recoverable: false,
+      },
+    });
+    setActivePlaybackGeneration(2);
+    usePlayerStore.setState({ currentTrack: queue[1], isPlaying: true });
+    finishTransport(undefined);
+
+    await waitFor(() =>
+      expect(usePlayerStore.getState().playbackError?.message).toBe('Unreadable track'),
+    );
+    expect(usePlayerStore.getState().isPlaying).toBe(false);
   });
 
   describe('unplayable tracks during automatic advance', () => {
@@ -282,6 +391,26 @@ describe('usePlaybackLifecycle', () => {
         payload: { path: '/music/track-1.mp3', seamless: false, generation: 1 },
       });
     };
+
+    it.each([
+      [new PlaybackStartError('stream', 'No audio output')],
+      [new Error('IPC error')],
+    ])('stops automatic advance for a non-file failure', async (error) => {
+      playAdjacentTrackMock.mockImplementationOnce(async () => {
+        notePlaybackIntervention();
+        throw error;
+      });
+      await endTrackOne();
+
+      await waitFor(() =>
+        expect(reportErrorMock).toHaveBeenCalledWith(
+          'Failed to play next track',
+          expect.anything(),
+        ),
+      );
+      expect(playAdjacentTrackMock).toHaveBeenCalledTimes(1);
+      expect(usePlayerStore.getState().isPlaying).toBe(false);
+    });
 
     it('does not treat a superseded automatic advance as successfully started', async () => {
       playAdjacentTrackMock.mockResolvedValueOnce(null);
@@ -308,11 +437,12 @@ describe('usePlaybackLifecycle', () => {
       playAdjacentTrackMock
         .mockImplementationOnce(async () => {
           notePlaybackIntervention();
-          throw new Error('File not found');
+          throw new PlaybackStartError('preflight', 'File not found');
         })
         .mockImplementationOnce(async () => {
           notePlaybackIntervention();
           setActivePlaybackGeneration(3);
+          return usePlayerStore.getState().currentTrack;
         });
 
       await endTrackOne();
@@ -331,10 +461,11 @@ describe('usePlaybackLifecycle', () => {
       playAdjacentTrackMock
         .mockImplementationOnce(async () => {
           notePlaybackIntervention();
-          throw new Error('File not found');
+          throw new PlaybackStartError('decode', 'Unsupported file');
         })
         .mockImplementationOnce(async () => {
           notePlaybackIntervention();
+          return usePlayerStore.getState().currentTrack;
         });
 
       await endTrackOne();
@@ -359,6 +490,7 @@ describe('usePlaybackLifecycle', () => {
         const next = state.previewNext();
         if (next) state.activateTrackAtIndex(next.index);
         setActivePlaybackGeneration(getActivePlaybackGeneration() + 1);
+        return next?.track ?? null;
       });
 
       await endTrackOne();
@@ -388,7 +520,7 @@ describe('usePlaybackLifecycle', () => {
     it('stops instead of cycling when every remaining track fails', async () => {
       playAdjacentTrackMock.mockImplementation(async () => {
         notePlaybackIntervention();
-        throw new Error('File not found');
+        throw new PlaybackStartError('preflight', 'File not found');
       });
 
       await endTrackOne();

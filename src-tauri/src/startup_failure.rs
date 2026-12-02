@@ -92,7 +92,8 @@ fn write_error_log(message: &str) -> Option<PathBuf> {
     let log = crate::database::get_app_data_dir()
         .ok()?
         .join("startup-error.log");
-    fs::write(&log, format!("{message}\n")).ok()?;
+    let redacted = crate::log_privacy::redact_home_directory(message);
+    fs::write(&log, format!("{redacted}\n")).ok()?;
     Some(log)
 }
 
@@ -120,7 +121,10 @@ fn log_note(message: &str) -> String {
 
 /// Shows why the Tauri application could not be built.
 pub fn report_build_failure(error: &str) {
-    eprintln!("error while building Tauri application: {error}");
+    eprintln!(
+        "error while building Tauri application: {}",
+        crate::log_privacy::redact_home_directory(error)
+    );
     let _ = rfd::MessageDialog::new()
         .set_level(rfd::MessageLevel::Error)
         .set_title("Tarab could not start")
@@ -132,7 +136,10 @@ pub fn report_build_failure(error: &str) {
 /// Shows that the library database could not be opened (before Tauri starts) and offers to move
 /// it aside (renamed, not deleted) and start again with an empty library.
 pub fn report_database_failure(database_error: &str, instance: InstanceLock) {
-    eprintln!("{database_error}");
+    eprintln!(
+        "{}",
+        crate::log_privacy::redact_home_directory(database_error)
+    );
     let log_note = log_note(database_error);
 
     let start_fresh = "Start with an empty library";

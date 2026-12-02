@@ -10,6 +10,7 @@ import {
   dbReconcileFolderScan,
   generateCoverArtHashes,
   getBatchMetadata,
+  type ScanReconcileError,
   type ScanReconcileResult,
   scanLibrary,
   syncLyricsIndex,
@@ -66,6 +67,7 @@ const runBatches = async <T, R>(
   for (const batch of chunkArray(items, batchSize)) {
     if (isCancelled?.()) throw new Error('Library scan cancelled');
     const batchResult = await worker(batch);
+    if (isCancelled?.()) throw new Error('Library scan cancelled');
     results.push(...batchResult);
     done += batch.length;
     onProgress?.(done, items.length);
@@ -108,21 +110,13 @@ interface ScanSingleFolderOptions {
    * operations. Callers map this ratio to their own display scale.
    */
   onProgress: (ratio: number) => void;
-  isCancelled: () => boolean;
+  signal: AbortSignal;
 }
 
 interface ScanSingleFolderResult {
-  folderPath: string;
-  discoveredPaths: string[];
-  /** False when the walk skipped unreadable entries; reconcile then keeps rows it did not see. */
-  traversalComplete: boolean;
+  reconcileId: string;
   tracks: Track[];
-  metadataErrors: {
-    path: string | null;
-    code: string;
-    message: string;
-    recoverable: boolean;
-  }[];
+  metadataErrors: ScanReconcileError[];
 }
 
 /**
@@ -131,34 +125,24 @@ interface ScanSingleFolderResult {
  * Returns the Track[] for the scanned folder only. Merging into the full
  * library and DB persistence are separate concerns handled by the hook.
  */
-async function scanSingleFolder({
-  folderPath,
-  followSymlinks,
-  downloadArtwork,
-  onProgress,
-  isCancelled,
-}: ScanSingleFolderOptions): Promise<ScanSingleFolderResult> {
-  const scan = await scanLibrary(folderPath, followSymlinks);
+async function scanSingleFolder(
+  { folderPath, followSymlinks, downloadArtwork, onProgress, signal }: ScanSingleFolderOptions,
+  scanId: string,
+): Promise<ScanSingleFolderResult> {
+  const scan = await scanLibrary(folderPath, followSymlinks, { scanId, signal });
+  signal.throwIfAborted();
+  const { reconcileId } = scan;
+  if (!reconcileId) throw new Error('Library scan did not return a reconciliation identifier.');
   const filePaths = scan.paths;
-  if (isCancelled()) throw new Error('Library scan cancelled');
+  const isCancelled = () => signal.aborted;
   onProgress(0.1);
-
-  const traversalComplete = scan.traversalErrors.length === 0 && scan.skippedErrorCount === 0;
-  const traversalErrors = scan.traversalErrors.map((error) => ({
-    path: error.path,
-    code: 'traversalIncomplete',
-    message: error.message,
-    recoverable: true,
-  }));
 
   if (filePaths.length === 0) {
     onProgress(1);
     return {
-      folderPath,
-      discoveredPaths: [],
-      traversalComplete,
+      reconcileId,
       tracks: [],
-      metadataErrors: traversalErrors,
+      metadataErrors: [],
     };
   }
 
@@ -191,6 +175,7 @@ async function scanSingleFolder({
         );
         coverArtHashes = Object.fromEntries(hashed);
       } catch (err) {
+        signal.throwIfAborted();
         logError('Failed to precompute cover art hashes', {
           source: 'useLibraryScan',
           error: err,
@@ -205,6 +190,7 @@ async function scanSingleFolder({
     artist: meta.artist || 'Unknown Artist',
     albumArtist: meta.album_artist ?? null,
     album: meta.album || 'Unknown Album',
+    genres: meta.genres,
     year: meta.year,
     trackNumber: meta.track_number,
     discNumber: meta.disc_number,
@@ -231,11 +217,9 @@ async function scanSingleFolder({
 
   onProgress(0.85);
   return {
-    folderPath,
-    discoveredPaths: filePaths,
-    traversalComplete,
+    reconcileId,
     tracks,
-    metadataErrors: [...traversalErrors, ...metadataErrors],
+    metadataErrors,
   };
 }
 
@@ -244,9 +228,7 @@ async function persistFolderTracks(
   queryClient: QueryClient,
 ): Promise<ScanReconcileResult> {
   const result = await dbReconcileFolderScan({
-    folderPath: scan.folderPath,
-    discoveredPaths: scan.discoveredPaths,
-    traversalComplete: scan.traversalComplete,
+    reconcileId: scan.reconcileId,
     errors: scan.metadataErrors,
     tracks: scan.tracks.map((t) => ({
       id: t.id,
@@ -254,6 +236,7 @@ async function persistFolderTracks(
       artist: t.artist,
       albumArtist: t.albumArtist ?? null,
       album: t.album,
+      genres: t.genres,
       year: t.year,
       trackNumber: t.trackNumber ?? null,
       discNumber: t.discNumber ?? null,
@@ -275,6 +258,35 @@ async function persistFolderTracks(
 
   await invalidateLibraryForMutation(queryClient, 'scan');
   return result;
+}
+
+async function reconcileSingleFolder(
+  options: ScanSingleFolderOptions,
+  queryClient: QueryClient,
+  onPersist: () => void,
+): Promise<ScanReconcileResult> {
+  const scanId = crypto.randomUUID();
+  const { signal } = options;
+  const cancelTraversal = () => cancelLibraryScan(scanId).catch(() => undefined);
+  const onAbort = () => {
+    void cancelTraversal();
+  };
+  signal.addEventListener('abort', onAbort, { once: true });
+  try {
+    signal.throwIfAborted();
+    const scan = await scanSingleFolder(options, scanId);
+    signal.throwIfAborted();
+    onPersist();
+    const result = await persistFolderTracks(scan, queryClient);
+    signal.throwIfAborted();
+    return result;
+  } catch (error) {
+    // The scan command may settle after an earlier cancellation reached native state.
+    await cancelTraversal();
+    throw error;
+  } finally {
+    signal.removeEventListener('abort', onAbort);
+  }
 }
 
 /* ─── HOOK ───────────────────────────────────────────────────────────────── */
@@ -300,7 +312,7 @@ export function useLibraryScan(): UseLibraryScanResult {
   const setScanProgress = useLibraryStore((s) => s.setScanProgress);
 
   const isScanningRef = useRef(isScanning);
-  const scanCancelledRef = useRef(false);
+  const activeScanRef = useRef<{ controller: AbortController; done: Promise<void> } | null>(null);
   useEffect(() => {
     isScanningRef.current = isScanning;
   }, [isScanning]);
@@ -318,149 +330,166 @@ export function useLibraryScan(): UseLibraryScanResult {
 
   const [folderStatuses, setFolderStatuses] = useState<Record<string, FolderStatus>>({});
 
-  const scanFolder = useCallback(
-    async (folderPath: string, options?: ScanFolderOptions): Promise<FolderScanStatus> => {
-      const statusKey = options?.statusKey ?? folderPath;
-      scanCancelledRef.current = false;
+  const runScan = useCallback(
+    async <T>(work: (signal: AbortSignal) => Promise<T>) => {
+      while (activeScanRef.current) await activeScanRef.current.done;
+      if (!isMountedRef.current) return;
+
+      const controller = new AbortController();
+      let finish!: () => void;
+      const done = new Promise<void>((resolve) => {
+        finish = resolve;
+      });
+      activeScanRef.current = { controller, done };
       setIsScanning(true);
       setScanProgress(0);
-      setFolderStatuses((prev) => ({ ...prev, [statusKey]: { status: 'scanning' } }));
-
       try {
-        const scan = await scanSingleFolder({
-          folderPath,
-          followSymlinks,
-          downloadArtwork,
-          // Map 0-1 ratio to 0-85 display range, leaving 85-100 for DB writes
-          onProgress: (ratio) => setScanProgress(clampProgress(ratio * 85)),
-          isCancelled: () => scanCancelledRef.current,
-        });
-
-        setScanProgress(90);
-
-        const result = await persistFolderTracks(scan, queryClient);
-
-        const status: FolderScanStatus = result.status === 'complete' ? 'success' : 'partial';
-        setFolderStatuses((prev) => ({
-          ...prev,
-          [statusKey]: { status, lastScanned: new Date() },
-        }));
-        setScanProgress(100);
-        recordLibraryScan();
-        if (!options?.silent && result.status === 'complete') {
-          notifications.notifyScanComplete(result.discoveredCount);
-          window.dispatchEvent(new CustomEvent('tarab:manual-scan-complete'));
-        }
-
-        void syncLyricsIndex().catch((err) =>
-          logError('Failed to refresh lyrics index', {
-            source: 'useLibraryScan',
-            error: err,
-          }),
-        );
-        return status;
-      } catch (e) {
-        const cancelled = e instanceof Error && e.message.toLowerCase().includes('cancel');
-        if (options?.reportErrors !== false) {
-          reportError(`Failed to scan folder: ${folderPath}`, {
-            source: 'useLibraryScan',
-            error: e,
-          });
-        }
-        const status: FolderScanStatus = cancelled ? 'partial' : 'error';
-        setFolderStatuses((prev) => ({ ...prev, [statusKey]: { status } }));
-        return status;
+        return await work(controller.signal);
       } finally {
+        activeScanRef.current = null;
         setIsScanning(false);
+        finish();
       }
     },
-    [downloadArtwork, followSymlinks, libraryFolders, queryClient, setIsScanning, setScanProgress],
+    [setIsScanning, setScanProgress],
+  );
+
+  const scanFolder = useCallback(
+    async (folderPath: string, options?: ScanFolderOptions): Promise<FolderScanStatus> => {
+      const outcome = await runScan(async (signal): Promise<FolderScanStatus> => {
+        const statusKey = options?.statusKey ?? folderPath;
+        setFolderStatuses((prev) => ({ ...prev, [statusKey]: { status: 'scanning' } }));
+
+        try {
+          const result = await reconcileSingleFolder(
+            {
+              folderPath,
+              followSymlinks,
+              downloadArtwork,
+              onProgress: (ratio) => setScanProgress(clampProgress(ratio * 85)),
+              signal,
+            },
+            queryClient,
+            () => setScanProgress(90),
+          );
+          signal.throwIfAborted();
+
+          const status: FolderScanStatus = result.status === 'complete' ? 'success' : 'partial';
+          setFolderStatuses((prev) => ({
+            ...prev,
+            [statusKey]: { status, lastScanned: new Date() },
+          }));
+          setScanProgress(100);
+          recordLibraryScan();
+          if (!options?.silent && result.status === 'complete') {
+            notifications.notifyScanComplete(result.discoveredCount);
+            window.dispatchEvent(new CustomEvent('tarab:manual-scan-complete'));
+          }
+
+          void syncLyricsIndex().catch((err) =>
+            logError('Failed to refresh lyrics index', {
+              source: 'useLibraryScan',
+              error: err,
+            }),
+          );
+          return status;
+        } catch (e) {
+          if (!signal.aborted && options?.reportErrors !== false) {
+            reportError(`Failed to scan folder: ${folderPath}`, {
+              source: 'useLibraryScan',
+              error: e,
+            });
+          }
+          const status: FolderScanStatus = signal.aborted ? 'partial' : 'error';
+          setFolderStatuses((prev) => ({ ...prev, [statusKey]: { status } }));
+          return status;
+        }
+      });
+      return outcome ?? 'partial';
+    },
+    [downloadArtwork, followSymlinks, queryClient, runScan, setScanProgress],
   );
 
   const rescanAll = useCallback(async (): Promise<void> => {
     if (libraryFolders.length === 0) return;
+    await runScan(async (signal) => {
+      let discoveredCount = 0;
+      let completedFolders = 0;
+      const total = libraryFolders.length;
 
-    setIsScanning(true);
-    scanCancelledRef.current = false;
-    setScanProgress(0);
+      for (let i = 0; i < total && !signal.aborted; i++) {
+        const folderPath = libraryFolders[i];
+        // Each folder owns an equal slice of the 0-100 progress range
+        const sliceStart = i / total;
+        const sliceSize = 1 / total;
 
-    let discoveredCount = 0;
-    let completedFolders = 0;
-    const total = libraryFolders.length;
+        setFolderStatuses((prev) => ({ ...prev, [folderPath]: { status: 'scanning' } }));
 
-    for (let i = 0; i < total; i++) {
-      const folderPath = libraryFolders[i];
-      // Each folder owns an equal slice of the 0-100 progress range
-      const sliceStart = i / total;
-      const sliceSize = 1 / total;
+        try {
+          const result = await reconcileSingleFolder(
+            {
+              folderPath,
+              followSymlinks,
+              downloadArtwork,
+              // Map folder's internal 0-1 ratio into its progress slice (85% of slice = scan, 15% = DB)
+              onProgress: (ratio) =>
+                setScanProgress(clampProgress((sliceStart + sliceSize * ratio * 0.85) * 100)),
+              signal,
+            },
+            queryClient,
+            () => setScanProgress(clampProgress((sliceStart + sliceSize * 0.9) * 100)),
+          );
+          signal.throwIfAborted();
+          discoveredCount += result.discoveredCount;
+          if (result.status === 'complete') completedFolders += 1;
 
-      setFolderStatuses((prev) => ({ ...prev, [folderPath]: { status: 'scanning' } }));
-
-      try {
-        const scan = await scanSingleFolder({
-          folderPath,
-          followSymlinks,
-          downloadArtwork,
-          // Map folder's internal 0-1 ratio into its progress slice (85% of slice = scan, 15% = DB)
-          onProgress: (ratio) =>
-            setScanProgress(clampProgress((sliceStart + sliceSize * ratio * 0.85) * 100)),
-          isCancelled: () => scanCancelledRef.current,
-        });
-
-        setScanProgress(clampProgress((sliceStart + sliceSize * 0.9) * 100));
-
-        const result = await persistFolderTracks(scan, queryClient);
-        discoveredCount += result.discoveredCount;
-        if (result.status === 'complete') completedFolders += 1;
-
-        setFolderStatuses((prev) => ({
-          ...prev,
-          [folderPath]: {
-            status: result.status === 'complete' ? 'success' : 'partial',
-            lastScanned: new Date(),
-          },
-        }));
-      } catch (e) {
-        const cancelled = e instanceof Error && e.message.toLowerCase().includes('cancel');
-        reportError(`Failed to scan folder: ${folderPath}`, {
-          source: 'useLibraryScan',
-          error: e,
-        });
-        setFolderStatuses((prev) => ({
-          ...prev,
-          [folderPath]: { status: cancelled ? 'partial' : 'error' },
-        }));
-        if (cancelled) break;
+          setFolderStatuses((prev) => ({
+            ...prev,
+            [folderPath]: {
+              status: result.status === 'complete' ? 'success' : 'partial',
+              lastScanned: new Date(),
+            },
+          }));
+        } catch (e) {
+          if (!signal.aborted) {
+            reportError(`Failed to scan folder: ${folderPath}`, {
+              source: 'useLibraryScan',
+              error: e,
+            });
+          }
+          setFolderStatuses((prev) => ({
+            ...prev,
+            [folderPath]: { status: signal.aborted ? 'partial' : 'error' },
+          }));
+        }
       }
-    }
 
-    await invalidateLibraryForMutation(queryClient, 'scan');
-    setIsScanning(false);
-    setScanProgress(100);
-    recordLibraryScan();
-    if (completedFolders === total) {
-      notifications.notifyScanComplete(discoveredCount);
-      window.dispatchEvent(new CustomEvent('tarab:manual-scan-complete'));
-    }
+      await invalidateLibraryForMutation(queryClient, 'scan');
+      if (!signal.aborted) {
+        setScanProgress(100);
+        recordLibraryScan();
+        if (completedFolders === total) {
+          notifications.notifyScanComplete(discoveredCount);
+          window.dispatchEvent(new CustomEvent('tarab:manual-scan-complete'));
+        }
+      }
 
-    void syncLyricsIndex().catch((err) =>
-      logError('Failed to refresh lyrics index', {
-        source: 'useLibraryScan',
-        error: err,
-      }),
-    );
-  }, [
-    downloadArtwork,
-    followSymlinks,
-    libraryFolders,
-    queryClient,
-    setIsScanning,
-    setScanProgress,
-  ]);
+      void syncLyricsIndex().catch((err) =>
+        logError('Failed to refresh lyrics index', {
+          source: 'useLibraryScan',
+          error: err,
+        }),
+      );
+    });
+  }, [downloadArtwork, followSymlinks, libraryFolders, queryClient, runScan, setScanProgress]);
 
   const cancelScan = useCallback(async () => {
-    scanCancelledRef.current = true;
-    await cancelLibraryScan();
+    const active = activeScanRef.current;
+    if (active) {
+      active.controller.abort(new Error('Library scan cancelled'));
+    } else {
+      await cancelLibraryScan();
+    }
   }, []);
 
   const clearWatchDebounces = useCallback(() => {
@@ -578,8 +607,10 @@ export function useLibraryScan(): UseLibraryScanResult {
   );
 
   useEffect(() => {
+    isMountedRef.current = true;
     return () => {
       isMountedRef.current = false;
+      activeScanRef.current?.controller.abort(new Error('Library scan cancelled'));
       watchQueueRef.current.clear();
       clearWatchDebounces();
       void watchLibraryPaths([]).catch(() => undefined);

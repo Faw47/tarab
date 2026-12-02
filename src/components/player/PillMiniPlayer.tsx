@@ -1,6 +1,5 @@
 import clsx from 'clsx';
 import { Pause, Play } from 'lucide-react';
-import type React from 'react';
 import { memo, useCallback, useState } from 'react';
 import { useShallow } from 'zustand/react/shallow';
 import { toggleCurrentPlayback } from '../../lib/playback-actions';
@@ -10,6 +9,7 @@ import { CoverArtImage } from '../shared/CoverArtImage';
 
 interface PillMiniPlayerProps {
   onExpand: () => void;
+  reducedEffects?: boolean;
 }
 
 const RING_SIZE = 58;
@@ -56,7 +56,7 @@ const ProgressRing = memo(() => {
 });
 ProgressRing.displayName = 'ProgressRing';
 
-export const PillMiniPlayer = memo(({ onExpand }: PillMiniPlayerProps) => {
+export const PillMiniPlayer = memo(({ onExpand, reducedEffects = false }: PillMiniPlayerProps) => {
   const currentTrack = usePlayerStore((s) => s.currentTrack);
   const { isPlaying } = usePlayerStore(
     useShallow((s) => ({
@@ -65,34 +65,29 @@ export const PillMiniPlayer = memo(({ onExpand }: PillMiniPlayerProps) => {
   );
   const [isHovered, setIsHovered] = useState(false);
 
-  const handleTogglePlay = useCallback(
-    async (e: React.MouseEvent) => {
-      e.stopPropagation();
-      try {
-        if (!currentTrack) return;
-        await toggleCurrentPlayback();
-      } catch (e) {
-        reportError('Failed to toggle playback', { source: 'pill-mini-player', error: e });
-      }
-    },
-    [currentTrack],
-  );
+  const handleTogglePlay = useCallback(async () => {
+    try {
+      if (!currentTrack) return;
+      await toggleCurrentPlayback();
+    } catch (e) {
+      reportError('Failed to toggle playback', { source: 'pill-mini-player', error: e });
+    }
+  }, [currentTrack]);
 
   if (!currentTrack) return null;
 
   return (
     <div
-      className="fixed bottom-6 left-6 z-40 group cursor-pointer"
+      className="relative group"
       onMouseEnter={() => setIsHovered(true)}
       onMouseLeave={() => setIsHovered(false)}
     >
       <div
-        onClick={onExpand}
         className={clsx(
-          'relative overflow-hidden',
+          'relative',
           'transition-[color,background-color,border-color,opacity,box-shadow,transform,width,height,left,right,top,bottom] duration-[var(--motion-standard)]',
-          isHovered && 'scale-110',
-          isPlaying && !isHovered && 'animate-breathe',
+          !reducedEffects && isHovered && 'scale-110',
+          !reducedEffects && isPlaying && !isHovered && 'animate-breathe',
         )}
         style={{ width: RING_SIZE, height: RING_SIZE }}
       >
@@ -105,7 +100,7 @@ export const PillMiniPlayer = memo(({ onExpand }: PillMiniPlayerProps) => {
 
         <div
           className={clsx(
-            'absolute rounded-full overflow-hidden',
+            'absolute rounded-full overflow-hidden pointer-events-none',
             'bg-black/[0.88] border border-white/10',
             'shadow-[0_8px_30px_rgba(0,0,0,0.45)]',
           )}
@@ -124,26 +119,33 @@ export const PillMiniPlayer = memo(({ onExpand }: PillMiniPlayerProps) => {
             iconClassName="w-5 h-5"
             lazy={false}
           />
+        </div>
 
-          <div
-            className={clsx(
-              'absolute inset-0 flex items-center justify-center bg-black/[0.42] backdrop-blur-md',
-              'transition-opacity duration-[var(--motion-standard)]',
-              isHovered ? 'opacity-100' : 'opacity-0',
-            )}
+        <button
+          type="button"
+          aria-label="Expand player"
+          onClick={onExpand}
+          className="absolute inset-0 cursor-pointer rounded-full focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-white"
+        />
+        <div
+          className={clsx(
+            'pointer-events-none absolute inset-[4px] flex items-center justify-center rounded-full bg-black/[0.42] backdrop-blur-md',
+            'transition-opacity duration-[var(--motion-standard)]',
+            isHovered ? 'opacity-100' : 'opacity-0 group-focus-within:opacity-100',
+          )}
+        >
+          <button
+            type="button"
+            onClick={handleTogglePlay}
+            className="pointer-events-auto w-8 h-8 flex items-center justify-center rounded-full bg-white/[0.18] hover:bg-white/[0.28] transition-colors duration-[var(--motion-standard)] active:scale-[0.9] shadow-[0_0_18px_var(--hero-glow)]"
+            aria-label={isPlaying ? 'Pause' : 'Play'}
           >
-            <button
-              onClick={handleTogglePlay}
-              className="w-8 h-8 flex items-center justify-center rounded-full bg-white/[0.18] hover:bg-white/[0.28] transition-colors duration-[var(--motion-standard)] active:scale-[0.9] shadow-[0_0_18px_var(--hero-glow)]"
-              aria-label={isPlaying ? 'Pause' : 'Play'}
-            >
-              {isPlaying ? (
-                <Pause className="w-3.5 h-3.5 text-white" fill="currentColor" />
-              ) : (
-                <Play className="w-3.5 h-3.5 text-white ml-0.5" fill="currentColor" />
-              )}
-            </button>
-          </div>
+            {isPlaying ? (
+              <Pause className="w-3.5 h-3.5 text-white" fill="currentColor" />
+            ) : (
+              <Play className="w-3.5 h-3.5 text-white ml-0.5" fill="currentColor" />
+            )}
+          </button>
         </div>
       </div>
 

@@ -2,6 +2,7 @@ use crate::database::{DbPlaylist, DbTrack, SharedDatabase};
 use crate::file_ops::{ensure_existing_path_allowed, SharedLibraryRoots};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::collections::VecDeque;
 use std::fs;
@@ -10,47 +11,80 @@ use std::sync::Arc;
 use tauri::{Emitter, Manager};
 use walkdir::WalkDir;
 
-const UNSUPPORTED_GENRE_RULE_MESSAGE: &str =
-    "ByGenre rules are not supported by the current track schema.";
 pub struct PlaylistGuard {
-    lock: Mutex<()>,
-    recent_mutations: Mutex<VecDeque<(String, PlaylistDetail)>>,
+    lock: Mutex<VecDeque<AppliedPlaylistMutation>>,
+}
+
+struct AppliedPlaylistMutation {
+    operation: &'static str,
+    playlist_id: String,
+    id: String,
+    payload_hash: [u8; 32],
+    detail: Option<PlaylistDetail>,
 }
 
 pub type SharedPlaylistGuard = Arc<PlaylistGuard>;
 
 pub fn create_playlist_guard() -> SharedPlaylistGuard {
     Arc::new(PlaylistGuard {
-        lock: Mutex::new(()),
-        recent_mutations: Mutex::new(VecDeque::new()),
+        lock: Mutex::new(VecDeque::new()),
     })
 }
 
 impl PlaylistGuard {
-    fn mutation_result(&self, key: &str) -> Option<PlaylistDetail> {
-        self.recent_mutations
-            .lock()
-            .iter()
-            .find(|(stored_key, _)| stored_key == key)
-            .map(|(_, detail)| detail.clone())
-    }
-
-    fn store_mutation_result(&self, key: String, detail: PlaylistDetail) {
+    fn apply_track_mutation(
+        &self,
+        db: &SharedDatabase,
+        operation: &'static str,
+        playlist_id: &str,
+        mutation_id: &str,
+        payload: &[&[String]],
+        apply: impl FnOnce() -> Result<(), String>,
+    ) -> Result<PlaylistDetail, String> {
         const MAX_RECENT_MUTATIONS: usize = 256;
-        let mut recent = self.recent_mutations.lock();
-        if recent.len() >= MAX_RECENT_MUTATIONS {
-            recent.pop_front();
+        let id = mutation_id.trim();
+        if id.is_empty() || id.len() > 128 {
+            return Err("mutationId must contain 1 to 128 characters".to_string());
         }
-        recent.push_back((key, detail));
-    }
-}
+        let payload_bytes = serde_json::to_vec(payload).map_err(|error| error.to_string())?;
+        let payload_hash: [u8; 32] = Sha256::digest(payload_bytes).into();
 
-fn mutation_key(operation: &str, playlist_id: &str, mutation_id: &str) -> Result<String, String> {
-    let id = mutation_id.trim();
-    if id.is_empty() || id.len() > 128 {
-        return Err("mutationId must contain 1 to 128 characters".to_string());
+        let mut recent = self.lock.lock();
+        let mutation_index = recent.iter().position(|mutation| {
+            mutation.operation == operation
+                && mutation.playlist_id == playlist_id
+                && mutation.id == id
+        });
+        let mutation = if let Some(index) = mutation_index {
+            &mut recent[index]
+        } else {
+            apply()?;
+            if recent.len() >= MAX_RECENT_MUTATIONS {
+                recent.pop_front();
+            }
+            // Record the committed write before loading its detail, which can fail independently.
+            recent.push_back(AppliedPlaylistMutation {
+                operation,
+                playlist_id: playlist_id.to_string(),
+                id: id.to_string(),
+                payload_hash,
+                detail: None,
+            });
+            let index = recent.len() - 1;
+            &mut recent[index]
+        };
+
+        if mutation.payload_hash != payload_hash {
+            return Err("mutationId was already used with a different payload".to_string());
+        }
+        if let Some(detail) = &mutation.detail {
+            return Ok(detail.clone());
+        }
+
+        let detail = get_playlist_detail_internal(db, playlist_id)?;
+        mutation.detail = Some(detail.clone());
+        Ok(detail)
     }
-    Ok(format!("{operation}:{playlist_id}:{id}"))
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -363,13 +397,12 @@ fn deserialize_rules(raw: &Option<String>) -> Option<Vec<SmartPlaylistRule>> {
         .and_then(|value| serde_json::from_str::<Vec<SmartPlaylistRule>>(value).ok())
 }
 
-fn validate_supported_smart_rules(rules: &Option<Vec<SmartPlaylistRule>>) -> Result<(), String> {
-    if rules.as_ref().is_some_and(|rules| {
-        rules
-            .iter()
-            .any(|rule| matches!(rule, SmartPlaylistRule::ByGenre { .. }))
-    }) {
-        Err(UNSUPPORTED_GENRE_RULE_MESSAGE.to_string())
+fn validate_smart_rules(rules: &[SmartPlaylistRule]) -> Result<(), String> {
+    if rules
+        .iter()
+        .any(|rule| matches!(rule, SmartPlaylistRule::ByGenre { genre } if genre.trim().is_empty()))
+    {
+        Err("Genre is required for a By Genre rule.".to_string())
     } else {
         Ok(())
     }
@@ -413,7 +446,14 @@ fn track_matches_rule(track: &DbTrack, rule: &SmartPlaylistRule, now_ms: i64) ->
             let needle = album.trim().to_lowercase();
             !needle.is_empty() && track.album.to_lowercase().contains(&needle)
         }
-        SmartPlaylistRule::ByGenre { .. } => false,
+        SmartPlaylistRule::ByGenre { genre } => {
+            let needle = genre.trim().to_lowercase();
+            !needle.is_empty()
+                && track
+                    .genres
+                    .iter()
+                    .any(|value| value.trim().to_lowercase() == needle)
+        }
         SmartPlaylistRule::ByYear {
             start_year,
             end_year,
@@ -426,16 +466,9 @@ fn track_matches_rule(track: &DbTrack, rule: &SmartPlaylistRule, now_ms: i64) ->
     }
 }
 
-fn resolve_smart_tracks(
-    all_tracks: &[DbTrack],
-    rules: &[SmartPlaylistRule],
-) -> (Vec<DbTrack>, Option<String>) {
+fn resolve_smart_tracks(all_tracks: &[DbTrack], rules: &[SmartPlaylistRule]) -> Vec<DbTrack> {
     let now_ms = to_i64(now_millis_u64().unwrap_or(0));
-    let has_unsupported_genre = rules
-        .iter()
-        .any(|rule| matches!(rule, SmartPlaylistRule::ByGenre { .. }));
-
-    let filtered = all_tracks
+    all_tracks
         .iter()
         .filter(|track| {
             rules
@@ -443,15 +476,7 @@ fn resolve_smart_tracks(
                 .all(|rule| track_matches_rule(track, rule, now_ms))
         })
         .cloned()
-        .collect::<Vec<_>>();
-
-    let sync_error = if has_unsupported_genre {
-        Some(UNSUPPORTED_GENRE_RULE_MESSAGE.to_string())
-    } else {
-        None
-    };
-
-    (filtered, sync_error)
+        .collect()
 }
 
 fn resolve_folder_tracks(all_tracks: &[DbTrack], folder_path: &str) -> Vec<DbTrack> {
@@ -552,8 +577,7 @@ fn build_detail_from_record(
         }
         PlaylistType::Smart => {
             let tracks = cached_all_tracks(db, all_tracks)?;
-            let rules = smart_rules.clone().unwrap_or_default();
-            let (resolved, sync_error) = resolve_smart_tracks(tracks, &rules);
+            let resolved = resolve_smart_tracks(tracks, smart_rules.as_deref().unwrap_or_default());
             let entries = resolved
                 .iter()
                 .enumerate()
@@ -562,7 +586,7 @@ fn build_detail_from_record(
             (
                 entries.iter().map(|entry| entry.track_id.clone()).collect(),
                 entries,
-                sync_error,
+                None,
             )
         }
         PlaylistType::FolderSync => {
@@ -788,7 +812,7 @@ fn create_playlist_blocking(
     if trimmed_name.is_empty() {
         return Err("Playlist name is required".to_string());
     }
-    validate_supported_smart_rules(&smart_rules)?;
+    validate_smart_rules(smart_rules.as_deref().unwrap_or_default())?;
     if playlist_type == PlaylistType::FolderSync {
         let path = folder_path
             .as_deref()
@@ -874,7 +898,7 @@ fn update_playlist_blocking(
     }
 
     if let Some(next_rules) = smart_rules {
-        validate_supported_smart_rules(&Some(next_rules.clone()))?;
+        validate_smart_rules(&next_rules)?;
         playlist.smart_rules = serialize_rules(&Some(next_rules));
     }
 
@@ -1008,27 +1032,26 @@ fn add_tracks_to_playlist_blocking(
     track_ids: Vec<String>,
     mutation_id: String,
 ) -> Result<PlaylistDetail, String> {
-    let _lock = guard.lock.lock();
-    let key = mutation_key("add", &playlist_id, &mutation_id)?;
-    if let Some(detail) = guard.mutation_result(&key) {
-        return Ok(detail);
-    }
+    guard.apply_track_mutation(
+        &db,
+        "add",
+        &playlist_id,
+        &mutation_id,
+        &[&track_ids],
+        || {
+            let playlist = db
+                .get_playlist_by_id(&playlist_id)
+                .map_err(|e| e.to_string())?
+                .ok_or_else(|| "Playlist not found".to_string())?;
 
-    let playlist = db
-        .get_playlist_by_id(&playlist_id)
-        .map_err(|e| e.to_string())?
-        .ok_or_else(|| "Playlist not found".to_string())?;
+            if PlaylistType::from_db_value(&playlist.playlist_type) != PlaylistType::Manual {
+                return Err("Tracks can only be added to manual playlists".to_string());
+            }
 
-    if PlaylistType::from_db_value(&playlist.playlist_type) != PlaylistType::Manual {
-        return Err("Tracks can only be added to manual playlists".to_string());
-    }
-
-    db.add_tracks_to_playlist(&playlist_id, &track_ids)
-        .map_err(|e| e.to_string())?;
-
-    let detail = get_playlist_detail_internal(&db, &playlist_id)?;
-    guard.store_mutation_result(key, detail.clone());
-    Ok(detail)
+            db.add_tracks_to_playlist(&playlist_id, &track_ids)
+                .map_err(|e| e.to_string())
+        },
+    )
 }
 
 #[tauri::command]
@@ -1037,11 +1060,12 @@ pub async fn remove_tracks_from_playlist(
     db: tauri::State<'_, SharedDatabase>,
     playlist_id: String,
     track_ids: Vec<String>,
+    mutation_id: String,
 ) -> Result<PlaylistDetail, String> {
     let guard = guard.inner().clone();
     let db = db.inner().clone();
     tauri::async_runtime::spawn_blocking(move || {
-        remove_tracks_from_playlist_blocking(guard, db, playlist_id, track_ids)
+        remove_tracks_from_playlist_blocking(guard, db, playlist_id, track_ids, mutation_id)
     })
     .await
     .map_err(|error| format!("Playlist task failed: {error}"))?
@@ -1052,13 +1076,19 @@ fn remove_tracks_from_playlist_blocking(
     db: SharedDatabase,
     playlist_id: String,
     track_ids: Vec<String>,
+    mutation_id: String,
 ) -> Result<PlaylistDetail, String> {
-    let _lock = guard.lock.lock();
-
-    db.remove_tracks_from_playlist(&playlist_id, &track_ids)
-        .map_err(|e| e.to_string())?;
-
-    get_playlist_detail_internal(&db, &playlist_id)
+    guard.apply_track_mutation(
+        &db,
+        "remove",
+        &playlist_id,
+        &mutation_id,
+        &[&track_ids],
+        || {
+            db.remove_tracks_from_playlist(&playlist_id, &track_ids)
+                .map_err(|e| e.to_string())
+        },
+    )
 }
 
 #[tauri::command]
@@ -1101,13 +1131,21 @@ pub async fn reorder_playlist_tracks(
     guard: tauri::State<'_, SharedPlaylistGuard>,
     db: tauri::State<'_, SharedDatabase>,
     playlist_id: String,
+    expected_track_ids: Vec<String>,
     track_ids: Vec<String>,
     mutation_id: String,
 ) -> Result<PlaylistDetail, String> {
     let guard = guard.inner().clone();
     let db = db.inner().clone();
     tauri::async_runtime::spawn_blocking(move || {
-        reorder_playlist_tracks_blocking(guard, db, playlist_id, track_ids, mutation_id)
+        reorder_playlist_tracks_blocking(
+            guard,
+            db,
+            playlist_id,
+            expected_track_ids,
+            track_ids,
+            mutation_id,
+        )
     })
     .await
     .map_err(|error| format!("Playlist task failed: {error}"))?
@@ -1117,22 +1155,35 @@ fn reorder_playlist_tracks_blocking(
     guard: SharedPlaylistGuard,
     db: SharedDatabase,
     playlist_id: String,
+    expected_track_ids: Vec<String>,
     track_ids: Vec<String>,
     mutation_id: String,
 ) -> Result<PlaylistDetail, String> {
-    let _lock = guard.lock.lock();
-    let key = mutation_key("reorder", &playlist_id, &mutation_id)?;
-    if let Some(detail) = guard.mutation_result(&key) {
-        return Ok(detail);
-    }
+    guard.apply_track_mutation(
+        &db,
+        "reorder",
+        &playlist_id,
+        &mutation_id,
+        &[&expected_track_ids, &track_ids],
+        || {
+            let playlist = db
+                .get_playlist_by_id(&playlist_id)
+                .map_err(|e| e.to_string())?
+                .ok_or_else(|| "Playlist not found".to_string())?;
+            if PlaylistType::from_db_value(&playlist.playlist_type) != PlaylistType::Manual {
+                return Err("Only manual playlists can be reordered".to_string());
+            }
 
-    let now = to_i64(now_millis_u64()?);
-    db.set_playlist_tracks(&playlist_id, &track_ids, now)
-        .map_err(|e| e.to_string())?;
-
-    let detail = get_playlist_detail_internal(&db, &playlist_id)?;
-    guard.store_mutation_result(key, detail.clone());
-    Ok(detail)
+            let now = to_i64(now_millis_u64()?);
+            let reordered = db
+                .reorder_playlist_tracks(&playlist_id, &expected_track_ids, &track_ids, now)
+                .map_err(|e| e.to_string())?;
+            if !reordered {
+                return Err("Playlist changed or the requested track order is invalid".to_string());
+            }
+            Ok(())
+        },
+    )
 }
 
 #[tauri::command]
@@ -1215,17 +1266,6 @@ fn sync_playlist_blocking(
         }
     }
 
-    if matches!(playlist_type, PlaylistType::Smart) {
-        if let Some(rules) = deserialize_rules(&playlist.smart_rules) {
-            let has_unsupported_genre = rules
-                .iter()
-                .any(|rule| matches!(rule, SmartPlaylistRule::ByGenre { .. }));
-            if has_unsupported_genre {
-                sync_error = Some(UNSUPPORTED_GENRE_RULE_MESSAGE.to_string());
-            }
-        }
-    }
-
     let now = to_i64(now_millis_u64()?);
     db.set_playlist_sync_state(&playlist_id, Some(now), sync_error.as_deref(), now)
         .map_err(|e| e.to_string())?;
@@ -1302,14 +1342,17 @@ fn reset_playlists_data_blocking(
 }
 
 #[tauri::command]
-pub async fn get_playlists_data_path(app: tauri::AppHandle) -> Result<String, String> {
-    tauri::async_runtime::spawn_blocking(move || get_playlists_data_path_blocking(app))
-        .await
-        .map_err(|error| format!("Playlist task failed: {error}"))?
-}
-
-fn get_playlists_data_path_blocking(app: tauri::AppHandle) -> Result<String, String> {
-    Ok(get_playlists_path(&app).to_string_lossy().to_string())
+pub async fn open_playlists_data_folder(app: tauri::AppHandle) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let folder = app
+            .path()
+            .app_data_dir()
+            .map_err(|error| error.to_string())?;
+        fs::create_dir_all(&folder).map_err(|error| error.to_string())?;
+        tauri_plugin_opener::open_path(folder, None::<&str>).map_err(|error| error.to_string())
+    })
+    .await
+    .map_err(|error| format!("Playlist task failed: {error}"))?
 }
 
 #[cfg(test)]
@@ -1391,46 +1434,177 @@ mod tests {
         assert_eq!(count("folder"), Some(30));
     }
 
-    fn sample_detail(id: &str) -> PlaylistDetail {
-        PlaylistDetail {
-            summary: PlaylistSummary {
-                id: id.to_string(),
-                name: "Playlist".to_string(),
-                playlist_type: PlaylistType::Manual,
-                track_count: 0,
-                missing_count: 0,
-                smart_rules: None,
-                folder_path: None,
-                created_at: 1,
-                updated_at: 1,
-                is_pinned: false,
-                pinned_at: None,
-                last_synced_at: None,
-                sync_error: None,
-            },
-            track_ids: Vec::new(),
-            entries: Vec::new(),
-        }
+    fn seed_playlist(playlist_type: PlaylistType) -> SharedDatabase {
+        let db = Arc::new(crate::database::Database::in_memory_for_tests().expect("test database"));
+        db.create_playlist(&DbPlaylist {
+            id: "playlist-1".to_string(),
+            name: "Playlist".to_string(),
+            playlist_type: playlist_type.as_db_value().to_string(),
+            folder_path: None,
+            smart_rules: None,
+            created_at: 1,
+            updated_at: 1,
+            is_pinned: false,
+            pinned_at: None,
+            last_synced_at: None,
+            sync_error: None,
+        })
+        .expect("create playlist");
+        db
     }
 
     #[test]
-    fn playlist_mutation_cache_returns_the_original_result_for_a_retry() {
+    fn playlist_add_retry_returns_the_original_result_and_checks_its_payload() {
         let guard = create_playlist_guard();
-        let key = mutation_key("add", "playlist-1", "mutation-1").expect("valid key");
-        let detail = sample_detail("playlist-1");
+        let db = seed_playlist(PlaylistType::Manual);
+        let add = |track: &str, mutation: &str| {
+            add_tracks_to_playlist_blocking(
+                Arc::clone(&guard),
+                Arc::clone(&db),
+                "playlist-1".to_string(),
+                vec![track.to_string()],
+                mutation.to_string(),
+            )
+        };
 
-        guard.store_mutation_result(key.clone(), detail);
+        add("a", "mutation-1").expect("add first track");
+        db.remove_tracks_from_playlist("playlist-1", &["a".to_string()])
+            .expect("remove first track");
+        add("b", "mutation-2").expect("add another track");
 
         assert_eq!(
-            guard
-                .mutation_result(&key)
-                .expect("cached mutation result")
-                .summary
-                .id,
-            "playlist-1"
+            add("a", "mutation-1").expect("cached add result").track_ids,
+            ["a"]
         );
-        assert!(mutation_key("add", "playlist-1", "").is_err());
-        assert!(mutation_key("add", "playlist-1", &"x".repeat(129)).is_err());
+        assert!(add("c", "mutation-1").is_err());
+        assert!(add("c", "").is_err());
+        assert!(add("c", &"x".repeat(129)).is_err());
+        assert_eq!(
+            get_playlist_detail_internal(&db, "playlist-1")
+                .expect("current playlist detail")
+                .track_ids,
+            ["b"]
+        );
+    }
+
+    #[test]
+    fn playlist_remove_retry_does_not_remove_a_track_added_again() {
+        let guard = create_playlist_guard();
+        let db = seed_playlist(PlaylistType::Manual);
+        db.set_playlist_tracks("playlist-1", &["a".into(), "b".into()], 1)
+            .expect("seed playlist tracks");
+        let remove = || {
+            remove_tracks_from_playlist_blocking(
+                Arc::clone(&guard),
+                Arc::clone(&db),
+                "playlist-1".into(),
+                vec!["a".into()],
+                "remove-a".into(),
+            )
+        };
+
+        assert_eq!(remove().expect("remove a").track_ids, ["b"]);
+        db.add_tracks_to_playlist("playlist-1", &["a".into()])
+            .expect("add a again");
+        assert_eq!(remove().expect("replay removal result").track_ids, ["b"]);
+        assert_eq!(
+            get_playlist_detail_internal(&db, "playlist-1")
+                .expect("read current playlist")
+                .track_ids,
+            ["b", "a"]
+        );
+    }
+
+    #[test]
+    fn playlist_reorder_rejects_unknown_missing_and_duplicate_ids() {
+        let guard = create_playlist_guard();
+        let db = seed_playlist(PlaylistType::Manual);
+        db.set_playlist_tracks("playlist-1", &["a".to_string(), "b".to_string()], 1)
+            .expect("seed playlist tracks");
+
+        for (index, track_ids) in [vec!["b", "unknown"], vec!["b"], vec!["b", "b"]]
+            .into_iter()
+            .enumerate()
+        {
+            assert!(reorder_playlist_tracks_blocking(
+                Arc::clone(&guard),
+                Arc::clone(&db),
+                "playlist-1".to_string(),
+                vec!["a".to_string(), "b".to_string()],
+                track_ids.into_iter().map(str::to_string).collect(),
+                format!("mutation-{index}"),
+            )
+            .is_err());
+        }
+        assert_eq!(
+            get_playlist_detail_internal(&db, "playlist-1")
+                .expect("current playlist detail")
+                .track_ids,
+            ["a", "b"]
+        );
+    }
+
+    #[test]
+    fn playlist_reorder_rejects_an_outdated_order_with_the_same_members() {
+        let guard = create_playlist_guard();
+        let db = seed_playlist(PlaylistType::Manual);
+        db.set_playlist_tracks("playlist-1", &["a".into(), "b".into(), "c".into()], 1)
+            .expect("seed playlist tracks");
+        let reorder = |expected: [&str; 3], next: [&str; 3], id: &str| {
+            reorder_playlist_tracks_blocking(
+                Arc::clone(&guard),
+                Arc::clone(&db),
+                "playlist-1".into(),
+                expected.into_iter().map(str::to_string).collect(),
+                next.into_iter().map(str::to_string).collect(),
+                id.into(),
+            )
+        };
+        let first =
+            reorder(["a", "b", "c"], ["b", "a", "c"], "first").expect("apply first movement");
+
+        assert!(reorder(["a", "b", "c"], ["a", "c", "b"], "stale").is_err());
+        let current = get_playlist_detail_internal(&db, "playlist-1")
+            .expect("read unchanged playlist detail");
+        assert_eq!(
+            serde_json::to_value(current).expect("serialize current detail"),
+            serde_json::to_value(first).expect("serialize first detail")
+        );
+    }
+
+    #[test]
+    fn playlist_reorder_retry_returns_the_original_detail_without_reapplying() {
+        let guard = create_playlist_guard();
+        let db = seed_playlist(PlaylistType::Manual);
+        db.set_playlist_tracks("playlist-1", &["a".into(), "b".into(), "c".into()], 1)
+            .expect("seed playlist tracks");
+        let reorder = |expected: [&str; 3], next: [&str; 3], id: &str| {
+            reorder_playlist_tracks_blocking(
+                Arc::clone(&guard),
+                Arc::clone(&db),
+                "playlist-1".into(),
+                expected.into_iter().map(str::to_string).collect(),
+                next.into_iter().map(str::to_string).collect(),
+                id.into(),
+            )
+        };
+        let first =
+            reorder(["a", "b", "c"], ["b", "a", "c"], "first").expect("apply first movement");
+        let second =
+            reorder(["b", "a", "c"], ["a", "b", "c"], "second").expect("restore original order");
+
+        let replay =
+            reorder(["a", "b", "c"], ["b", "a", "c"], "first").expect("replay first result");
+        assert_eq!(
+            serde_json::to_value(replay).expect("serialize cached detail"),
+            serde_json::to_value(first).expect("serialize first detail")
+        );
+        let current =
+            get_playlist_detail_internal(&db, "playlist-1").expect("read current playlist");
+        assert_eq!(
+            serde_json::to_value(current).expect("serialize current detail"),
+            serde_json::to_value(second).expect("serialize second detail")
+        );
     }
 
     fn sample_track(
@@ -1448,6 +1622,7 @@ mod tests {
             artist: artist.to_string(),
             album_artist: None,
             album: album.to_string(),
+            genres: Vec::new(),
             year,
             duration,
             file_path: format!("/tmp/{}.mp3", id),
@@ -1481,7 +1656,7 @@ mod tests {
             SmartPlaylistRule::LongerThan { seconds: 200 },
         ];
 
-        let (resolved, _) = resolve_smart_tracks(&tracks, &rules);
+        let resolved = resolve_smart_tracks(&tracks, &rules);
         assert_eq!(resolved.len(), 1);
         assert_eq!(resolved[0].id, "a");
     }
@@ -1512,34 +1687,54 @@ mod tests {
     }
 
     #[test]
-    fn by_genre_rule_returns_sync_error_without_matching_every_track() {
-        let tracks = vec![sample_track(
-            "a",
-            "Artist",
-            "Album",
-            Some(2024),
-            200.0,
-            1,
-            None,
-        )];
-        let rules = vec![SmartPlaylistRule::ByGenre {
-            genre: "Classical".to_string(),
-        }];
+    fn smart_playlist_by_genre_matches_each_complete_genre_even_after_sync() {
+        let db = Arc::new(crate::database::Database::in_memory_for_tests().expect("test database"));
+        let guard = create_playlist_guard();
+        let roots = crate::file_ops::create_library_roots_state();
+        let track = |id, genres: &[&str]| {
+            let mut track = sample_track(id, "Artist", "Album", None, 200.0, 1, None);
+            track.genres = genres.iter().map(|genre| genre.to_string()).collect();
+            track
+        };
+        db.upsert_tracks_batch(&[
+            track("jazz", &["Classical", "Jazz"]),
+            track("fusion", &["Jazz Fusion"]),
+            track("untagged", &[]),
+        ])
+        .expect("store tracks");
 
-        let (resolved, sync_error) = resolve_smart_tracks(&tracks, &rules);
-        assert_eq!(resolved.len(), 0);
-        assert!(sync_error.is_some());
+        let detail = create_playlist_blocking(
+            Arc::clone(&guard),
+            Arc::clone(&db),
+            Arc::clone(&roots),
+            "Jazz".to_string(),
+            PlaylistType::Smart,
+            Some(vec![SmartPlaylistRule::ByGenre {
+                genre: " jAzZ ".to_string(),
+            }]),
+            None,
+        )
+        .expect("create genre playlist");
+        assert_eq!(detail.track_ids, ["jazz"]);
+
+        let synced =
+            sync_playlist_blocking(guard, db, roots, detail.summary.id).expect("sync playlist");
+        assert_eq!(synced.track_ids, ["jazz"]);
+        assert_eq!(synced.summary.sync_error, None);
     }
 
     #[test]
-    fn genre_rule_validation_rejects_new_rules() {
-        let rules = Some(vec![SmartPlaylistRule::ByGenre {
-            genre: "Classical".to_string(),
-        }]);
+    fn genre_rule_validation_rejects_blank_genres() {
+        let rules = [SmartPlaylistRule::ByGenre {
+            genre: "  ".to_string(),
+        }];
 
-        let result = validate_supported_smart_rules(&rules);
+        let result = validate_smart_rules(&rules);
 
-        assert_eq!(result, Err(UNSUPPORTED_GENRE_RULE_MESSAGE.to_string()));
+        assert_eq!(
+            result,
+            Err("Genre is required for a By Genre rule.".to_string())
+        );
     }
 
     #[test]

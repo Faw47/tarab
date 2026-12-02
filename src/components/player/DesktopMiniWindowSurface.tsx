@@ -1,4 +1,4 @@
-import { emitTo } from '@tauri-apps/api/event';
+import { invoke } from '@tauri-apps/api/core';
 import { getCurrentWindow } from '@tauri-apps/api/window';
 import { ExternalLink, Minimize2, Pause, Play, SkipBack, SkipForward } from 'lucide-react';
 import {
@@ -10,20 +10,23 @@ import {
   useRef,
   useState,
 } from 'react';
-import {
-  EVENT_DESKTOP_CONTROL_ACTION,
-  EVENT_DESKTOP_PLAYBACK_SNAPSHOT,
-  EVENT_DESKTOP_SEEK,
-  EVENT_DESKTOP_SNAPSHOT_REQUEST,
-  MAIN_WINDOW_LABEL,
-} from '../../features/app/desktop-events';
+import { EVENT_DESKTOP_PLAYBACK_SNAPSHOT } from '../../features/app/desktop-events';
 import { useReactivePalette } from '../../hooks/useReactivePalette';
 import { useTauriEvent } from '../../hooks/useTauriEvent';
 import { coverArtUrl } from '../../lib/cover-art-url';
 import { formatTime } from '../../lib/format-time';
-import type { DesktopControlAction, DesktopPlaybackSnapshot } from '../../types';
+import type { DesktopPlaybackSnapshot } from '../../types';
 import { Button } from '../ui/button';
 import { cn } from '../ui/liquid-glass';
+
+type MiniPlayerControl = 'toggle-play' | 'next' | 'previous' | 'show-main';
+type MiniPlayerIntent =
+  | { type: 'control'; action: MiniPlayerControl }
+  | { type: 'seek'; positionSecs: number }
+  | { type: 'request-snapshot' };
+
+const sendMiniPlayerIntent = (intent: MiniPlayerIntent): Promise<void> =>
+  invoke('plugin:mini-player|send_intent', { intent });
 
 const EMPTY_SNAPSHOT: DesktopPlaybackSnapshot = {
   track: null,
@@ -74,12 +77,12 @@ export const DesktopMiniWindowSurface = ({
     [durationSecs, displayPositionSecs],
   );
 
-  const sendAction = useCallback(async (action: DesktopControlAction) => {
-    await emitTo(MAIN_WINDOW_LABEL, EVENT_DESKTOP_CONTROL_ACTION, action);
+  const sendAction = useCallback(async (action: MiniPlayerControl) => {
+    await sendMiniPlayerIntent({ type: 'control', action });
   }, []);
 
   const sendSeek = useCallback(async (positionSecs: number) => {
-    await emitTo(MAIN_WINDOW_LABEL, EVENT_DESKTOP_SEEK, { positionSecs });
+    await sendMiniPlayerIntent({ type: 'seek', positionSecs });
   }, []);
 
   const minimizeMiniWindow = useCallback(() => {
@@ -124,7 +127,7 @@ export const DesktopMiniWindowSurface = ({
   );
 
   useEffect(() => {
-    void emitTo(MAIN_WINDOW_LABEL, EVENT_DESKTOP_SNAPSHOT_REQUEST);
+    void sendMiniPlayerIntent({ type: 'request-snapshot' });
   }, []);
 
   useEffect(() => {

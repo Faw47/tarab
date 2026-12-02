@@ -22,14 +22,14 @@ This project is a Tauri desktop app with a React frontend and Rust backend.
 2. Mini window is a controlled surface (snapshot + control intents), not a state owner.
 3. Desktop-originated actions (tray/app menu/media keys) should route through `desktop-control-action` to main window.
 4. Keep IPC payloads typed on both sides (avoid ad-hoc JSON blobs).
-5. All custom Rust commands are main-window-only at the invoke-handler boundary. Mini-player behavior must use typed snapshot/control events, not direct custom command calls.
-6. Frontend playback actions route through `PlaybackCoordinator` in `src/lib/playback-actions.ts`. Source-changing native commands return a monotonic generation. Renderer event handlers must reject events from older generations. Commands that replace or stop the source (play, stop, adjacent track, editor preview) call `notePlaybackIntervention()`; a crossfade the renderer requested before the latest intervention is stale. Seek and device switches do not, because the backend applies them to the incoming crossfade source.
+5. Application commands are main-window-only at the invoke-handler boundary. The mini player listens for snapshots and sends typed intents through its dedicated `mini-player` plugin permission.
+6. `src/lib/playback-actions.ts` serializes transport IPC and queue-entry selection for `PlaybackCoordinator` and its named exports. Play and Stop supersede earlier requests that are still waiting to dispatch. The native audio thread acknowledges Play and crossfade after decoding playable samples and installing the source. The renderer commits that acknowledgement before the next request. Startup failures preserve the active source and distinguish file failures from output failures. Native Play, Stop, crossfade and gapless preload use monotonic generations. The audio command thread owns gapless source changes. Renderer event handlers must reject events from retired generations. Lyrics editor playback selects the edited track and guards seeks with its file path.
 
 ## Persistence
 
 - **Library authority**: Rust owns persistent folder grants in app data file **`library-grants.json`**. The renderer settings list is a display cache only. Library grant creation must use `select_library_folder`; do not restore a renderer command that accepts arbitrary root paths.
-- **File associations**: native launches create opaque pending intents. **Play once** grants one exact file until playback opens it; **Import folder** creates a persistent native grant; **Cancel** discards the request.
-- **Player session** (queue, position, speed, flags): fixed native store commands persist the
+- **File associations**: native launches create opaque pending intents. **Play once** grants one exact file for one accepted playback request. **Import folder** creates a persistent native grant. **Cancel** discards the request.
+- **Player session** (queue, position, speed, volume, boost, flags): fixed native store commands persist the
   small state in **`tarab-player.dat`**, key **`player-state`**, and the queue IDs in
   **`tarab-player-queue.dat`**, key **`queue`** (`src/features/app/player-state-store.ts`). The
   queue is written only when it changes, so position saves stay small; sessions saved before the
@@ -37,22 +37,26 @@ This project is a Tauri desktop app with a React frontend and Rust backend.
   path. On first load, if that key is empty, the app migrates from
   legacy **`session.json`** using the Rust command `load_playback_session`.
 - Player-state writes use a monotonic revision and one serialized latest-wins queue. Do not save
-  before hydration completes. Flush queued writes before a native quit.
+  before hydration completes. On native quit, capture the current snapshot, await the write
+  queue, and acknowledge the exit request. On Windows, an exit without an acknowledgement
+  checkpoints the native position for the same saved track and preserves the saved queue.
+  Hiding the main window keeps the session running.
 - **Audio output**: the setting `outputDevice` in `settings-store` is applied to the engine with `set_audio_output_device` (see `list_audio_output_devices` / `enumerate_output_devices` in `audio.rs`). Switching device stops the current stream on the backend. The audio thread reopens output the same way (`RecoverOutput`) when the sample counter stops for 2 s while playing (device removed) and, on Windows while following the system default, when the default device name changes. If that reopen fails, the backend stops playback and drops the stream, so the next Play opens a fresh one.
 - **Gapless**: when `gapless` is on and `crossfadeSeconds` is 0, `playback-near-end` triggers `preload_next_track`, which appends the next decoded source to the current `rodio::Sink`. The backend emits `playback-ended` with `{ seamless: true }` on the first sample of the follow-on track; `usePlaybackLifecycle` advances the queue without calling `play_track` again.
-- **Library scans**: the renderer sends one `ScanReconcileRequest` after traversal. Rust applies it
-  in one transaction and deletes rows only after complete traversal proves they are missing.
-  Unreadable entries below the scan root are skipped and reported (`traversalErrors`); the
-  renderer then sends `traversalComplete: false`.
-  Native traversal sends paths to the main window in bounded 500-path events. Do not restore one
-  unbounded path-array IPC response.
+- **Library scans**: Rust keeps the current reconciliation traversal and sends paths to the main
+  window in bounded 500-path events. The renderer submits metadata with a single-use reconciliation
+  ID valid for 30 minutes after traversal. Rust applies the updates in one transaction and removes
+  rows only after a complete traversal omits them and a fresh check confirms their paths are absent.
+  Cancellation, a newer scan, or a change in folder authority prevents a pending commit. The native
+  watcher watches resolved paths and reports changes using the configured folder spelling.
 - **Mini player window**: declared in `tauri.conf.json` (`mini-player.html`, 320×92, transparent, undecorated). `desktop_open_mini_window` shows it and moves it with `tauri-plugin-positioner` (`Position::BottomRight`). The Vite build includes a second entry (`mini-player.html` → `src/mini-player.tsx`).
 - **Library database/cache**: app-owned files use the `com.fawaz.tarab` directory. Existing `music-player` directories migrate in place on first access.
 - **Recoverable file removal**: normal disk removal uses app-owned recoverable Trash with one
   persistent token per successful file. Restore must validate the token and original target,
   restore the database snapshot, and retain the recovery record after any partial failure.
-- **Playlist retries**: add and reorder commands require a mutation ID. Repeated IDs must return
-  the cached `PlaylistDetail` without applying the database mutation again.
+- **Playlist retries**: add, remove, and reorder commands require a mutation ID. A repeated ID for
+  the same request returns its cached `PlaylistDetail`. Reorder requires the existing track order
+  as a precondition and preserves each entry's metadata.
 
 ## Desktop Integration Notes
 

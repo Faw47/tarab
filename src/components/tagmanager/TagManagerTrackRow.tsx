@@ -8,6 +8,7 @@ import { formatQuality } from './tag-manager-model';
 interface TagManagerTrackRowProps {
   track: Track;
   index: number;
+  totalTracks: number;
   height: number;
   isSelected: boolean;
   isFocused: boolean;
@@ -19,6 +20,7 @@ interface TagManagerTrackRowProps {
 export function TagManagerTrackRow({
   track,
   index,
+  totalTracks,
   height,
   isSelected,
   isFocused,
@@ -33,6 +35,8 @@ export function TagManagerTrackRow({
       id={`tag-manager-track-${track.id}`}
       role="option"
       aria-selected={isSelected}
+      aria-setsize={totalTracks}
+      aria-posinset={index + 1}
       onClick={onSelect}
       onContextMenu={(event) => {
         event.preventDefault();

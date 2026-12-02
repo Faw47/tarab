@@ -49,6 +49,7 @@ export const mapDbTrackToTrack = (track: {
   artist: string;
   albumArtist?: string | null;
   album: string;
+  genres?: string[];
   year: number | null;
   trackNumber?: number | null;
   discNumber?: number | null;
@@ -73,6 +74,7 @@ export const mapDbTrackToTrack = (track: {
     artist: track.artist,
     albumArtist: track.albumArtist ?? null,
     album: track.album,
+    genres: track.genres,
     year: track.year,
     trackNumber: track.trackNumber ?? null,
     discNumber: track.discNumber ?? null,
