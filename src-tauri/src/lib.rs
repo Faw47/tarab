@@ -167,6 +167,11 @@ fn cover_art_response(cache: &image_cache::ImageCache, uri: &http::Uri) -> http:
     }
 }
 
+fn app_context() -> tauri::Context<tauri::Wry> {
+    // On macOS the generated context also embeds the development Info.plist symbol.
+    tauri::generate_context!()
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     // Tauri's single-instance plugin forwards std::env::args(), which requires Unicode.
@@ -505,7 +510,7 @@ pub fn run() {
                 app_command_handler(invoke)
             }
         })
-        .build(tauri::generate_context!());
+        .build(app_context());
 
     match app {
         Ok(app) => app.run(|app_handle, event| match event {
@@ -663,7 +668,7 @@ mod tests {
     fn mini_window_control_permissions_are_scoped() {
         use tauri::ipc::Origin;
 
-        let mut context: tauri::Context<tauri::Wry> = tauri::generate_context!();
+        let mut context = app_context();
         let authority = context.runtime_authority_mut();
         let allowed = |command, window, webview| {
             authority
