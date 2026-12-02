@@ -21,9 +21,9 @@ for discovered files. Rust checks current grant scope and path absence before re
 
 File associations enter a bounded native pending-intent queue. The main renderer receives an opaque request ID, a display name, and the full parent folder path for the consent prompt. A Play once decision authorizes the exact selected file for one accepted playback request. An Import folder decision authorizes a specific folder. New and reauthorized grants exclude filesystem roots and the bare home directory.
 
-Audio and metadata read the resolved file path returned by the grant check. Linux and macOS open path components relative to directory handles without following links. Windows checks the resolved path of the opened handle. File moves and Trash restore refuse to replace an occupied destination. A move keeps the verified destination copy if it cannot remove the source. Tarab retains its Trash recovery record if the copy is in Trash. Tag edits read and write through the same staging file handle.
+Audio and metadata read the resolved file path returned by the grant check. Linux, macOS, and Windows open resolved path components relative to directory handles. Windows holds the parent chain through file moves and staged writes. File moves and Trash restore refuse to replace an occupied destination. A move keeps the verified destination copy if it cannot remove the source. Tarab retains its Trash recovery record if the copy is in Trash. Tag edits read and write through the same staging file handle.
 
-External playback links require confirmation for the displayed track. Existing link IDs still resolve. Link diagnostics record the event kind and count.
+External playback links require confirmation for the displayed track. The track menu copies a random link ID stored in this library, and the database indexes it for lookup. Upgrades preserve legacy IDs for tracks already in the library. Link diagnostics record the event kind and count.
 
 ## Privacy and network access
 

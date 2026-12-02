@@ -151,7 +151,7 @@ Signing secrets are set only in the `env` of the steps that use them, and `check
 6. Linux AppImage and Debian package architectures must match the x64 or arm64 job. The AppImage must be executable and its icon link must resolve inside the archive. `dpkg-deb` must accept the Debian package. The release workflow starts the AppImage and the extracted Debian executable with clean profiles on a virtual display and confirms that each saves a session on close before upload.
 7. CI and release workflows pin remote GitHub Actions to full commit SHAs. CI uses read-only repository permissions and checkouts without persisted credentials. The CI JavaScript job checks the release configuration.
 8. Each installer and package is uploaded as a workflow artifact.
-9. The publish job rejects duplicate asset names, stages one flat release directory, creates and verifies `SHA256SUMS.txt`, creates GitHub build-provenance attestations, and creates a release with those files. A rerun against an existing release fails and preserves its assets.
+9. The qualification job rejects duplicate asset names, creates and verifies `SHA256SUMS.txt`, and verifies each staged asset against the workflow's GitHub build-provenance attestation and source commit. A branch dispatch runs qualification. Only a version tag can publish the qualified files. A rerun against an existing release fails and preserves its assets.
 
 ## macOS private API
 

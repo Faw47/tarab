@@ -358,7 +358,7 @@ Tarab does not require an account and includes no analytics or crash-reporting c
 
 Tarab scans the following formats:
 
-`MP3` · `FLAC` · `WAV` · `OGG` · `M4A` · `AAC` · `AIFF` · `ALAC` · `WMA`
+`MP3` · `FLAC` · `WAV` · `Ogg Vorbis / Opus` · `M4A` · `AAC` · `AIFF` · `ALAC`
 
 Actual decoding and metadata support depend on Tarab’s Rust audio and metadata libraries.
 
