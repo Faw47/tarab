@@ -1022,8 +1022,10 @@ mod tests {
             .expect("write genres to file");
 
         let display_path = path.to_str().expect("display path");
-        let track = extract_metadata_fast(display_path, &path).expect("read track metadata");
-        let with_art = extract_metadata_with_art(display_path, &path).expect("read with artwork");
+        let resolved = fs::canonicalize(&path).expect("resolve metadata fixture");
+        let track = extract_metadata_fast(display_path, &resolved).expect("read track metadata");
+        let with_art =
+            extract_metadata_with_art(display_path, &resolved).expect("read with artwork");
         let expected = serde_json::json!(["Rock", "Jazz", "R&B/Soul"]);
         assert_eq!(serde_json::to_value(track).unwrap()["genres"], expected);
         assert_eq!(serde_json::to_value(with_art).unwrap()["genres"], expected);

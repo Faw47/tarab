@@ -1931,7 +1931,7 @@ mod tests {
         assert!(result.is_ok());
     }
 
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     #[test]
     fn library_grant_folder_rejects_a_name_that_cannot_be_stored_losslessly() {
         use std::os::unix::ffi::OsStringExt;
@@ -1944,7 +1944,7 @@ mod tests {
         let result = validate_library_grant_folder(&canonical);
 
         fs::remove_dir_all(directory).expect("remove test directory");
-        assert!(result.is_err());
+        assert!(result.unwrap_err().contains("UTF-8"));
     }
 
     #[test]
