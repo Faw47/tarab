@@ -8,105 +8,19 @@
   A modern local music player built around timed lyrics, library management, and interface design.
 </p>
 
-Tarab is a desktop music player for people who want the control of a serious local library without an interface that feels decades old.
+Tarab is a local music player for desktop listeners who maintain their own files and want timed lyrics they can search, correct and sync while listening. It reads embedded and sidecar lyrics, optionally looks up lyrics through LRCLIB, and includes an LRC editor. The same library supports tag editing, smart playlists and playlists synced to selected folders.
 
-It combines a polished album-first library with deeply integrated timed lyrics, a built-in LRC editor, metadata editing, smart playlists, native desktop controls, and two complete visual systems.
-
-Tarab runs on macOS, Windows, and Linux.
-
-> **Project status:** Tarab is under active development. No official binary release is currently available. Developers and testers can run or build it from source.
+> **Project status:** Tarab is built from source. macOS, Windows and Linux are target platforms with different levels of verification. See [project status](#project-status) and [build instructions](#build-from-source).
 
 ![Tarab Home view in the Liquid Glass theme](docs/screenshots/tarab-home-liquid-glass.jpg)
 
-## What makes Tarab different
+## Engineering highlights
 
-Many local music players are powerful, but their interfaces remain dense, dated, or dependent on plugins.
+- **Playback across desktop surfaces.** The React main window coordinates playback and queue actions. The mini player consumes typed snapshots and sends control intents. The Rust engine uses generation counters so late events from a replaced playback source cannot advance the queue.
+- **Library scans that preserve user data.** Native traversal streams file paths in bounded batches of 500. Rust reconciles the SQLite library in a transaction and only removes missing rows when traversal completed. Rescans preserve ratings, play history and playlist membership.
+- **Local file access and recovery.** Rust owns the folder grants created by the native picker. Tarab Trash records each removed file separately so it can be restored, including files originally stored on another drive.
 
-Tarab treats interface design, lyrics, playback, and library management as parts of the same product.
-
-Its main focus is not simply playing local files. It is making a large music library feel polished, visual, and pleasant to use.
-
-### Lyrics are part of the entire application
-
-Timed lyrics are not limited to a small panel beside the player.
-
-Tarab integrates lyrics into playback, search, editing, and the full-screen listening experience.
-
-It includes:
-
-* full-screen timed lyrics
-* synchronized line highlighting
-* embedded lyric support
-* local sidecar lyric support
-* automatic LRCLIB lookup
-* lyric-text search
-* adjustable lyric size and alignment
-* artwork-driven lyric backgrounds
-* background blur and motion controls
-* a built-in LRC editor
-
-Lyrics remain connected to the track, library, search, and playback experience instead of behaving like a separate add-on.
-
-### Edit timed lyrics without leaving the player
-
-Tarab includes a built-in LRC editor for creating, correcting, and synchronizing timed lyrics.
-
-You can:
-
-* add lyrics to a track
-* edit lyric text
-* create timed lyrics
-* adjust existing timestamps
-* synchronize lines with playback
-* correct downloaded lyrics
-* fix individual mistimed lines
-
-You do not need a separate LRC application just to repair or create lyrics for one track.
-
-### Fix metadata inside your library
-
-Tarab also includes a built-in tag editor.
-
-You can correct track information without leaving the player or opening another application.
-
-Tag changes feed directly back into Tarab’s:
-
-* album views
-* artist views
-* search
-* sorting
-* filters
-* playlists
-* library organization
-
-Track number, disc number, format, bitrate, sample rate, and file size persist in the library
-database. A rescan updates media metadata without resetting ratings, play history, or playlist
-membership.
-Scan paths cross the desktop boundary in bounded 500-path chunks. Rust applies the final folder
-reconciliation in one database transaction.
-
-File removal uses Tarab Trash by default. Tarab stores a bounded recovery record and returns one
-undo token per successful file. Removed files stay in Tarab Trash until you restore or delete them
-from **Settings > Storage > Removed Files**, which shows each file and the space it uses. Removal
-also works for libraries on another drive: the file is copied into Tarab Trash and then removed.
-Permanent deletion is a separate action with a second confirmation.
-
-### A modern interface for a serious library
-
-Tarab is designed as a complete desktop application rather than a utility wrapped around a track list.
-
-The interface includes:
-
-* album-first browsing
-* artwork-focused layouts
-* fast search and filtering
-* a persistent player bar
-* a full-screen player
-* a compact always-on-top mini player
-* native menus and shortcuts
-* hardware media-key support
-* operating-system playback controls
-* motion and visual effects that respect reduced-motion settings
+See [architecture](#architecture) for the React/Tauri boundary, Rust modules and desktop integration.
 
 ## Two complete visual systems
 
