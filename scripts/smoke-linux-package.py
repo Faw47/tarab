@@ -73,7 +73,7 @@ def wait_for_window(process):
 def smoke_package(executable):
     with tempfile.TemporaryDirectory(prefix="tarab-package-smoke-") as root:
         profile = Path(root)
-        env = dict(os.environ, APPIMAGE_EXTRACT_AND_RUN="1", LC_ALL="C")
+        env = dict(os.environ, APPIMAGE_EXTRACT_AND_RUN="1", LC_ALL="C", MESA_SHADER_CACHE_DISABLE="true")
         for directory in ("data", "config", "cache", "state"):
             path = profile / directory
             path.mkdir()

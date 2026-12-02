@@ -406,8 +406,15 @@ impl SymphoniaSource {
         emitted_samples: Arc<AtomicU64>,
         file_path: String,
     ) -> Option<Self> {
-        let channels = decoder.codec_params().channels?.count() as u16;
-        let sample_rate = decoder.codec_params().sample_rate?;
+        let params = decoder.codec_params();
+        let (channels, sample_rate) = match (params.channels, params.sample_rate) {
+            (Some(channels), Some(rate)) => (channels, rate),
+            // ALAC can describe its channels only in the decoder configuration.
+            _ => {
+                let spec = *decoder.last_decoded().spec();
+                (spec.channels, spec.rate)
+            }
+        };
         let track_id = format.default_track()?.id;
 
         Some(Self {
@@ -422,7 +429,7 @@ impl SymphoniaSource {
             pending_packet: None,
             skip_samples: 0,
             buf_pos: 0,
-            channels,
+            channels: channels.count() as u16,
             sample_rate,
         })
     }
@@ -840,6 +847,17 @@ mod tests {
         let duration = opened.expect("open").2;
         assert!((duration - 1.0005).abs() < 1e-9, "duration {duration}");
         assert!(estimated.is_some_and(|secs| (secs - 1.0).abs() < 0.01));
+    }
+
+    #[test]
+    fn alac_uses_channels_reported_by_the_decoder() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/mono-100ms.alac");
+        check_playable_audio(&path).expect("import ALAC using decoder channel information");
+        let (source, duration) = open_waveform_source(&path).expect("open ALAC");
+        assert_eq!(source.channels(), 1);
+        assert_eq!(source.sample_rate(), 44_100);
+        assert!((duration - 0.1).abs() < 1e-9);
+        assert_eq!(source.count(), 4_410);
     }
 
     #[test]
